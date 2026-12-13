@@ -1,8 +1,155 @@
 # Flow matching for rigid motion correction in 3D head-and-neck CBCT
 
+**현재 논문 원고 (2026-09-10):** [main.pdf](docs/arxiv/main.pdf) · [main.docx](docs/arxiv/main.docx) ·
+[편집 원본 main.tex](docs/arxiv/main.tex) · [빌드 및 최신 편집 기준](docs/arxiv/README.md).
+`main_restructured`를 메인으로 승격했으며, 최신 논문의 학습 경로·평가 규약은
+위 문서를 따른다. 아래 초기 개발 기록의 bridge 설명과 구분한다.
+
 The 3D extension of `Flow_matching_motion`. Blind rigid patient-motion correction: recover the
 volume *and* the per-view 6-DoF motion from a single motion-corrupted cone-beam scan, with a
 flow-matching image prior trained on the **geometry bridge**.
+
+## Five-step rigid endpoint guidance
+
+The CQ500 reconstruction uses five evaluations of the pretrained **image-linear
+bridge**, a 16-level Hash-INR for per-view rigid motion, and OS-ADMM for the
+volume. Run the evaluated 40-round joint refinement on one simulated test scan
+from the project root in the `flow_matching` environment.
+
+```bash
+python scripts/run_endpoint_guidance.py --run 4 --seed 1004 --fm-fit hybrid \
+  --refinement-fit quadratic --refinement-iters 100 --refinement-rounds 40 \
+  --refinement-lr-halflife 12 --out data/endpoint5_fused_p04
+```
+
+The run starts from the motion-corrupted all-view FDK. At `t = 0, .2, .4, .6, .8`, the
+frozen 500k EMA predicts the static endpoint `E = x_t + (1-t) v(x_t,t)`. The 16-level
+Hash-INR fits a per-view rigid trajectory to projections of E. While `t < 0.5` it uses the
+50-step Euler configuration on the 2x coarse grid: projection MSE, Adam at 0.003, 200
+updates with 24 random views each. On the full grid (`t >= 0.5`), `--fm-fit hybrid`
+replaces that fit by four all-view Gauss-Newton fits of 100 Adam updates each; the weights
+and Adam state persist across the switch. With those poses fixed, an ordered-subsets ADMM
+image update uses every measured view, in 10 subsets over three passes, with TV and
+nonnegativity. The FM prediction covers the measured barrel. The most recent physical
+reconstruction supplies its exterior. At step `k = 0…4`, the bridge moves `1/(5-k)` of the
+way from its current image toward the corrected endpoint.
+
+The same estimator, Adam optimizer and OS-ADMM state then carry over into 40
+full-resolution rounds after the fifth FM call. Each round linearizes the measured
+projections in the six rigid parameters at all 360 views, Adam updates the same Hash-INR
+against that damped quadratic, and OS-ADMM updates the image with the fitted poses. A fit
+is kept when it stays in the trust region (2 mm, 0.02 rad per view) and lowers the measured
+projection MSE on every fourth view; a rejected fit is repeated on the same linearization
+at a quarter of the learning rate. The Adam learning rate starts at 0.003 and halves every
+12 rounds after round five.
+
+**Scale gauge.** A cone-beam scan cannot separate object size from a translation that
+follows the gantry: shrinking the object about the isocentre by `s` and moving each view's
+translation to `C_v + (t_v - C_v)/s` (`C_v` the source position) leaves every projection
+unchanged. The Hash-INR trajectory is therefore kept on the slice with zero mean radial
+translation ([`zero_radial_gauge`](fm3d/rigid_motion.py)); this fixes one scalar and leaves
+each view free to move along its beam axis. Scores are reported after rigid alignment and
+after similarity alignment (rigid plus one isotropic scale), which removes this gauge as
+rigid alignment removes the global pose. `--no-zero-radial` turns the slice off.
+
+**Fused kernels (2026-12-02).** The 40-round chain took 209 s per scan; it now takes 90 s
+with the same statements.
+
+| Step (256³, 360 views, RTX A6000) | Before | After | Change |
+|---|---:|---:|---|
+| Pose linearization, per round | 2149 ms | 245 ms | one pass of a Gauss-Newton kernel accumulates the 6x6 normal equations per view (was six tangent projections) |
+| Acceptance check, per round | up to 3 x 166 ms | 45 ms | every fourth view, same views before and after, latest candidate first |
+| OS-ADMM image update, per call | 1007 ms | 706 ms | residual formed inside the forward ray pass; image update and extrapolation in one volume pass |
+| Full-grid fit at an FM endpoint | 8920 ms | about 2200 ms | four Gauss-Newton fits instead of 200 stochastic updates |
+
+Gates on one scan: [`gate_pose_gauss_newton.py`](scripts/gate_pose_gauss_newton.py) (fused
+against six-tangent linearization, relative difference 1.1e-4) and
+[`gate_endpoint_admm_fused.py`](scripts/gate_endpoint_admm_fused.py) (fused against
+reference sweep, 1.3e-5). Not adopted, measured on p00 and p03: fewer or more OS-ADMM
+passes per round, 50/150/200 Adam updates per round, no learning-rate decay, Gauss-Newton
+fits from the zero pose, and `torch.compile` of the prior (1.4 s instead of 2.8 s per call
+after 29 s of compilation).
+
+In `result.pt`, `x_t` is the last OS-ADMM volume on the acquisition reconstruction grid,
+`theta` is the rigid trajectory used for that update, and
+`x_final` is a separate FDK using that trajectory. The five FM trajectories are
+in `theta_hist` (mm and axis-angle radians), and any later trajectories are in
+`refinement_theta_hist`. `metrics.json` holds, for each volume, the rigid-aligned scores
+and the `*_similarity` scores with the fitted `scale_percent`, the zero-centred pose
+reprojection error after each step and round, and `rpe_scale_gauge_mm` (estimate and truth
+both on the zero-radial slice).
+The default checkpoint is `logs/fm3d_linbridge/ckpt_iter500000.pth`.
+The `--estimator` option selects `hash16` (default) or the earlier 30-knot `akima` fit.
+Use `--image-update cg-tv` to compare endpoint guidance with the legacy 3D CG/TV image
+solver, and `--no-prior` for the same chain without the FM prior. The CQ500 runner
+generates and scores the scan. The inference function
+[`reconstruct_rigid_endpoints`](fm3d/endpoint_guidance.py) takes the projections,
+acquisition operator and checkpoint directly.
+
+**Results.** CQ500 test split, simulated 10 mm / 10° peak-to-peak Akima motion, one run
+per scan. The setting above was selected on p00 and p03; the other 28 test scans are held
+out. PSNR and SSIM are measured inside the measured field of view after rigid alignment
+and after similarity alignment. RPE is the zero-centred pose reprojection error in detector
+millimetres. The 50-step rows are the archived runs, rescored with the same functions.
+
+| Held-out scans (n = 28) | Time per scan | PSNR rigid (dB) | SSIM rigid | PSNR similarity (dB) | SSIM similarity | RPE (mm) |
+|---|---:|---:|---:|---:|---:|---:|
+| Endpoint chain: 5 FM steps + 40 joint rounds | 88.5 s | 37.70 | 0.9855 | 38.45 | 0.9868 | 0.215 |
+| Default geometry bridge, 50 Euler steps | 451 s | 36.58 | 0.9779 | 37.80 | 0.9805 | 0.278 |
+| Paired difference | 5.1x faster | +1.12 | +0.0076 | +0.66 | +0.0063 | -0.063 |
+| Scans where the endpoint chain is better | | 22/28 | 27/28 | 22/28 | 27/28 | 20/28 |
+
+All six paired differences have Wilcoxon p ≤ 0.002. The endpoint-chain time is the mean
+of the 28 runs (maximum 97.9 s); the 50-step time is the mean of two replays on the same
+RTX A6000 (p00 454.5 s, p04 446.9 s, compiled prior). Times cover model and optimizer
+setup, the cold FDK and every FM, motion and image update, and exclude simulation and
+scoring. Those two replays differ from their archived runs by up to 1.2 dB rigid-aligned
+and 0.7 dB similarity-aligned PSNR, the rerun spread of one 50-step run.
+
+On the eight scans of the earlier comparison (p04–p11):
+
+| Method | Time per scan | PSNR rigid (dB) | SSIM rigid | PSNR similarity (dB) | SSIM similarity | RPE (mm) |
+|---|---:|---:|---:|---:|---:|---:|
+| Endpoint chain (this setting) | 89.5 s | 36.61 | 0.9846 | 38.04 | 0.9874 | 0.293 |
+| Same chain without the FM prior (`--no-prior`) | 74.1 s | 35.77 | 0.9811 | 37.06 | 0.9842 | 0.360 |
+| Endpoint chain before the fused kernels and the gauge slice | 208.7 s | 35.39 | 0.9802 | | | 0.345 |
+| Linear bridge, 5 FM steps only | 47.7 s | 30.44 | 0.9312 | | | 1.222 |
+| Linear bridge, 50 Euler steps | | 34.13 | 0.9584 | 35.40 | 0.9633 | 0.527 |
+| Default geometry bridge, 50 Euler steps | 451 s | 36.15 | 0.9773 | 37.51 | 0.9800 | 0.320 |
+
+The FM prior improves the chain on seven of these eight scans in every score. On single
+scans the rigid-aligned PSNR still depends on the simulated motion's own mean radial
+translation, which no blind method can recover (p04: 32.92 dB rigid, 38.25 dB similarity).
+All results are simulated; no measured scan has been reconstructed with this chain.
+[Per-scan results, scripts and logs](data/endpoint_fused_20261202/README.md) ·
+[results before the acceleration](data/endpoint_hash16_long_refinement/joint_eight.json)
+
+<details>
+<summary>Earlier refinement and Akima experiments</summary>
+
+On the first four held-out CQ500 scans (patients 283–286, seeds 1000–1003),
+five FM steps with the default Hash-INR reached 31.04 dB aligned PSNR and
+1.107 mm zero-centred reprojection error in 47.7 s on average. At 400 motion
+updates per step the means were 31.49 dB, 0.895 mm and 73.7 s. Five extra
+joint refinement rounds (200 motion updates each) reached 33.52 dB, 0.580 mm
+and 99.3 s. Times are per scan on one RTX A6000 and exclude scan simulation
+and scoring. [Matched per-patient results, including the fixed-pose control](data/endpoint_hash16_refinement/paired_first4.csv)
+
+The earlier `--estimator akima` pilot used two held-out CQ500 scans with simulated
+10 mm / 10° peak-to-peak motion. PSNR and
+SSIM use the rigidly aligned reconstruction inside the measured barrel. RPE is the
+zero-centred pose reprojection error in detector mm. Times cover reconstruction on one
+RTX A6000 and exclude simulation and evaluation.
+
+| Patient (seed) | PSNR, cold → guided | SSIM, cold → guided | RPE, cold → guided | Time |
+|---|---:|---:|---:|---:|
+| [283 (1000)](data/endpoint_guidance_pilot/p00_endpoint5_osadmm/metrics.json) | 23.44 → 32.39 dB | .550 → .949 | 6.43 → 1.28 mm | 47.3 s |
+| [284 (1001)](data/endpoint_guidance_pilot/p01_endpoint5_osadmm/metrics.json) | 22.78 → 33.76 dB | .553 → .965 | 6.61 → .84 mm | 47.9 s |
+
+On patient 283, the five-step Euler control using the same Akima fit and OS-ADMM image
+solver reached 30.89 dB, SSIM .931 and RPE 1.40 mm. [Control metrics](data/endpoint_guidance_pilot/p00_euler5_osadmm/metrics.json)
+
+</details>
 
 ## Where this comes from
 

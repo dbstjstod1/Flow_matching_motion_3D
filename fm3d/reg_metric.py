@@ -31,10 +31,16 @@ def _affine_from_theta(theta: torch.Tensor, shape, spacing) -> torch.Tensor:
     affine_grid works in [-1,1] on each axis, so the physical rotation has to be conjugated by
     the anisotropic voxel scaling: a rotation in mm is not a rotation in normalized units unless
     the voxels happen to be cubic. `S` carries that.
+
+    A seventh entry, if present, is an isotropic scale about the volume centre in PERCENT:
+    the sampling coordinates are multiplied by 1 + theta[6]/100 (the cone-beam scale gauge,
+    `rigid_motion.zero_radial_gauge`).
     """
     D, H, W = shape
     dz, dy, dx = spacing
-    R = so3_exp(theta[None, 3:])[0]                                   # (3,3) world (x,y,z)
+    R = so3_exp(theta[None, 3:6])[0]                                  # (3,3) world (x,y,z)
+    if theta.numel() == 7:
+        R = R * (1.0 + 0.01 * theta[6])
     t = theta[:3]
 
     # normalized half-extents, in the (x, y, z) order the rotation is written in
@@ -50,8 +56,12 @@ def _affine_from_theta(theta: torch.Tensor, shape, spacing) -> torch.Tensor:
 
 def rigid_align(src: torch.Tensor, ref: torch.Tensor, spacing, *, iters: int = 300,
                 lr: float = 0.02, mask: torch.Tensor | None = None,
-                init: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+                init: torch.Tensor | None = None,
+                scale: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Fit the 6-DoF pose that best maps `src` onto `ref`. -> (aligned src, theta).
+
+    `scale=True` adds one isotropic scale (theta[6], percent) and so quotients the cone-beam
+    scale gauge as well; the resampled values are left unscaled, as in the rigid case.
 
     Objective is masked NCC, not L2: the two volumes may differ in overall brightness (the whole
     reason `l2si` exists upstream) and the alignment must not chase that. With a mask, the means
@@ -64,6 +74,8 @@ def rigid_align(src: torch.Tensor, ref: torch.Tensor, spacing, *, iters: int = 3
     D, H, W = src.shape
     th = (torch.zeros(6, device=src.device) if init is None
           else init.detach().to(device=src.device, dtype=torch.float32).clone())
+    if scale and th.numel() == 6:
+        th = torch.cat([th, th.new_zeros(1)])
     th.requires_grad_(True)
     opt = torch.optim.Adam([th], lr=lr)
     r = ref[None, None]
@@ -127,8 +139,14 @@ def ssim(a: torch.Tensor, b: torch.Tensor, *, data_range: float, win: int = 7,
 def aligned_metrics(recon: torch.Tensor, gt: torch.Tensor, spacing, *,
                     mask: torch.Tensor | None = None, iters: int = 300,
                     init: torch.Tensor | None = None, return_theta: bool = False,
-                    return_aligned: bool = False):
+                    return_aligned: bool = False, similarity: bool = False):
     """THE headline metric. Rigidly align `recon` to `gt`, then score. See the module docstring.
+
+    `similarity=True` additionally scores after a 7-DoF alignment (rigid + one isotropic
+    scale, warm-started at the rigid fit): `psnr_similarity`, `ssim_similarity`,
+    `rmse_similarity`, `scale_percent`. A cone-beam scan cannot determine object size
+    separately from a gantry-synchronous translation, so the gap between the rigid and the
+    similarity numbers is that gauge, exactly as raw-vs-rigid is the SE(3) one.
 
     Both the raw and the aligned numbers are returned, deliberately: the gap between them IS the
     gauge, and watching it is how you tell a genuinely bad reconstruction from a well-reconstructed
@@ -165,6 +183,12 @@ def aligned_metrics(recon: torch.Tensor, gt: torch.Tensor, spacing, *,
     out["rmse_aligned"] = _rmse(al, gt)
     out["gauge_shift_mm"] = float(th[:3].norm())
     out["gauge_rot_deg"] = float(torch.rad2deg(th[3:].norm()))
+    if similarity:
+        sim, th7 = rigid_align(recon, gt, spacing, mask=mask, iters=iters, init=th, scale=True)
+        out["psnr_similarity"] = psnr(sim, gt, mask, peak)
+        out["ssim_similarity"] = ssim(sim, gt, data_range=dr, mask=mask)
+        out["rmse_similarity"] = _rmse(sim, gt)
+        out["scale_percent"] = float(th7[6])
     if return_theta and return_aligned:
         return out, th, al
     if return_aligned:

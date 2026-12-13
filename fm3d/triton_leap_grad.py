@@ -455,7 +455,7 @@ if HAVE_TRITON:
         L = dx * nrm / abs_ra
 
         gout = tl.zeros((BLOCK,), dtype=tl.float32)
-        if MODE == 2:
+        if MODE == 2 or MODE == 3:
             gout = tl.load(gout_ptr + (view * nv * nu).to(tl.int64) + pix, mask=mask,
                            other=0.0)
         ghat = gout * L
@@ -513,6 +513,9 @@ if HAVE_TRITON:
 
         if MODE == 0:
             tl.store(out_ptr + (view * nv * nu).to(tl.int64) + pix, L * S_tot, mask=mask)
+        if MODE == 3:
+            # DATA RESIDUAL in the same pass: out = gout - A(vol), gout holding the measurement
+            tl.store(out_ptr + (view * nv * nu).to(tl.int64) + pix, gout - L * S_tot, mask=mask)
         if MODE == 2:
             # L = dx * |r| / |r_a|
             bL = gout * S_tot
@@ -853,6 +856,195 @@ if HAVE_TRITON:
         tl.store(dout_ptr + pid_b.to(tl.int64) * Npix + p, dacc, mask=mask)
 
 
+GN_DIRS = 8                  # direction slots of `_joseph_gn_kernel` (tl.arange wants a power of 2)
+GN_OUT = GN_DIRS * GN_DIRS + GN_DIRS + 1
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _joseph_gn_kernel(vol_ptr, y_ptr, out_ptr,
+                          src_ptr, mod_ptr, rowv_ptr, colv_ptr, dgeom_ptr,
+                          nv, nu, NP, D, HW, NPROG,
+                          dx, dz, du, dv, u0g, v0g, b0, z0,
+                          BLOCK: tl.constexpr):
+        """GAUSS-NEWTON NORMAL EQUATIONS of the pinned Joseph forward, in ONE ray pass.
+
+        For every view, and K <= 8 geometry directions d_k (rows of `dgeom`, each the tangent
+        of (src, mod, rowv, colv) along one pose coordinate):
+
+            r      = A(vol; geom) - y                       per detector pixel
+            q_k    = dA/d(geom) . d_k                       per detector pixel
+            out    = [ sum q_k q_l (8x8) | sum q_k r (8) | sum r^2 ]
+
+        WHY IT IS ONE PASS. The derivative of a ray's value with respect to the WHOLE geometry
+        is carried by six numbers -- its partials in the source position (direct) and in the
+        ray vector r = det - p -- exactly the six accumulators `_leap_joseph_kernel` MODE 2
+        marches (with gout = 1). Every direction then costs one 6-term dot product per ray,
+        after the march. Six calls of `_joseph_tangent_kernel` plus a residual projection
+        march the same rays seven times for the same numbers.
+
+        Same frozen a.e. convention as the two kernels above (dominant axis, entry plane,
+        voxel indices, border masks). Each program STORES its partial sums in its own slot
+        (out is (V, NPROG, 73) fp32, reduced on the host in fp64): no atomics, deterministic.
+        """
+        view = tl.program_id(1)
+        pid = tl.program_id(0)
+        pix = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = pix < nv * nu
+        m = pix // nu
+        n = pix - m * nu
+
+        px = tl.load(src_ptr + view * 3 + 0)
+        py = tl.load(src_ptr + view * 3 + 1)
+        pz = tl.load(src_ptr + view * 3 + 2)
+        cx = tl.load(mod_ptr + view * 3 + 0)
+        cy = tl.load(mod_ptr + view * 3 + 1)
+        cz_ = tl.load(mod_ptr + view * 3 + 2)
+        vx = tl.load(rowv_ptr + view * 3 + 0)
+        vy = tl.load(rowv_ptr + view * 3 + 1)
+        vz = tl.load(rowv_ptr + view * 3 + 2)
+        ux = tl.load(colv_ptr + view * 3 + 0)
+        uy = tl.load(colv_ptr + view * 3 + 1)
+        uz = tl.load(colv_ptr + view * 3 + 2)
+
+        t_r = m.to(tl.float32) * dv + v0g
+        s = n.to(tl.float32) * du + u0g
+
+        rx = (cx + ux * s + vx * t_r) - px
+        ry = (cy + uy * s + vy * t_r) - py
+        rz = (cz_ + uz * s + vz * t_r) - pz
+
+        ydom = tl.abs(ry) > tl.abs(rx)
+        r_a = tl.where(ydom, ry, rx)
+        r_b = tl.where(ydom, rx, ry)
+        p_a = tl.where(ydom, py, px)
+        p_b = tl.where(ydom, px, py)
+        inv_ra = 1.0 / r_a
+        j0 = tl.where(r_a > 0.0, 0, NP - 1)
+
+        nrm = tl.sqrt(rx * rx + ry * ry + rz * rz)
+        abs_ra = tl.abs(r_a)
+        L = dx * nrm / abs_ra
+
+        S_tot = tl.zeros((BLOCK,), dtype=tl.float32)
+        a_a = tl.zeros((BLOCK,), dtype=tl.float32)      # d/dp (direct), without the factor L
+        a_b = tl.zeros((BLOCK,), dtype=tl.float32)
+        a_z = tl.zeros((BLOCK,), dtype=tl.float32)
+        e_a = tl.zeros((BLOCK,), dtype=tl.float32)      # d/dr, without L and the dL term
+        e_b = tl.zeros((BLOCK,), dtype=tl.float32)
+        e_z = tl.zeros((BLOCK,), dtype=tl.float32)
+
+        for j in range(0, NP):
+            w_j = j * dx + b0
+            lam = (w_j - p_a) * inv_ra
+            cb = (p_b + lam * r_b - b0) / dx
+            cz = (pz + lam * rz - z0) / dz
+            ibf = tl.floor(cb)
+            izf = tl.floor(cz)
+            wb = cb - ibf
+            wz = cz - izf
+            ib = ibf.to(tl.int32)
+            iz = izf.to(tl.int32)
+            okc0 = (ib >= 0) & (ib < NP)
+            okc1 = (ib + 1 >= 0) & (ib + 1 < NP)
+            okz0 = (iz >= 0) & (iz < D)
+            okz1 = (iz + 1 >= 0) & (iz + 1 < D)
+            voff = tl.where(ydom, 0, D * NP * NP).to(tl.int64)      # coalesced gather
+            fl00 = voff + iz.to(tl.int64) * HW + (j * NP).to(tl.int64) + ib.to(tl.int64)
+            f00 = tl.load(vol_ptr + fl00, mask=mask & okz0 & okc0, other=0.0)
+            f10 = tl.load(vol_ptr + fl00 + 1, mask=mask & okz0 & okc1, other=0.0)
+            f01 = tl.load(vol_ptr + fl00 + HW, mask=mask & okz1 & okc0, other=0.0)
+            f11 = tl.load(vol_ptr + fl00 + 1 + HW, mask=mask & okz1 & okc1, other=0.0)
+            S = (1.0 - wb) * (1.0 - wz) * f00 + wb * (1.0 - wz) * f10 \
+                + (1.0 - wb) * wz * f01 + wb * wz * f11
+            wgt = tl.where(j == j0, 0.5, 1.0)
+            S_tot += wgt * S
+            gb = wgt * ((1.0 - wz) * (f10 - f00) + wz * (f11 - f01)) / dx
+            gz = wgt * ((1.0 - wb) * (f01 - f00) + wb * (f11 - f10)) / dz
+            a_b += gb
+            a_z += gz
+            blam = gb * r_b + gz * rz
+            e_b += gb * lam
+            e_z += gz * lam
+            a_a -= blam * inv_ra
+            e_a -= blam * lam * inv_ra
+
+        sgn_a = tl.where(r_a >= 0.0, 1.0, -1.0)
+        bp_a = L * a_a
+        bp_b = L * a_b
+        bp_z = L * a_z
+        br_a = L * e_a + S_tot * dx * (r_a / (abs_ra * nrm) - nrm * sgn_a / (r_a * r_a))
+        br_b = L * e_b + S_tot * dx * r_b / (abs_ra * nrm)
+        br_z = L * e_z + S_tot * dx * rz / (abs_ra * nrm)
+        br_x = tl.where(ydom, br_b, br_a)
+        br_y = tl.where(ydom, br_a, br_b)
+        bp_x = tl.where(ydom, bp_b, bp_a)
+        bp_y = tl.where(ydom, bp_a, bp_b)
+
+        kk = tl.arange(0, 8)
+        gbase = dgeom_ptr + view * 96 + kk * 12
+        dpx = tl.load(gbase + 0)
+        dpy = tl.load(gbase + 1)
+        dpz = tl.load(gbase + 2)
+        dcx = tl.load(gbase + 3)
+        dcy = tl.load(gbase + 4)
+        dcz = tl.load(gbase + 5)
+        dvx = tl.load(gbase + 6)
+        dvy = tl.load(gbase + 7)
+        dvz = tl.load(gbase + 8)
+        dux = tl.load(gbase + 9)
+        duy = tl.load(gbase + 10)
+        duz = tl.load(gbase + 11)
+        # q[k, ray] = d(value)/dp . dp_k + d(value)/dr . dr_k,  dr_k = dc_k + s du_k + t dv_k - dp_k
+        drx = dcx[:, None] + dux[:, None] * s[None, :] + dvx[:, None] * t_r[None, :] - dpx[:, None]
+        dry = dcy[:, None] + duy[:, None] * s[None, :] + dvy[:, None] * t_r[None, :] - dpy[:, None]
+        drz = dcz[:, None] + duz[:, None] * s[None, :] + dvz[:, None] * t_r[None, :] - dpz[:, None]
+        q = dpx[:, None] * bp_x[None, :] + dpy[:, None] * bp_y[None, :] + dpz[:, None] * bp_z[None, :] \
+            + drx * br_x[None, :] + dry * br_y[None, :] + drz * br_z[None, :]
+        q = tl.where(mask[None, :], q, 0.0)
+
+        off = (view * nv * nu).to(tl.int64) + pix
+        res = tl.where(mask, L * S_tot - tl.load(y_ptr + off, mask=mask, other=0.0), 0.0)
+
+        ob = out_ptr + (view.to(tl.int64) * NPROG + pid) * 73
+        tl.store(ob + 64 + kk, tl.sum(q * res[None, :], axis=1))
+        tl.store(ob + 72, tl.sum(res * res))
+        for a in range(0, 8):
+            row = tl.sum(tl.where(kk[:, None] == a, q, 0.0), axis=0)
+            tl.store(ob + a * 8 + kk, tl.sum(q * row[None, :], axis=1))
+
+
+def leap_gauss_newton(vol, y, P, dgeom, *, dx, dy, dz, du, dv, u0=0.0, v_off=0.0, block=256):
+    """Per-view Gauss-Newton sums of the projection residual, one ray pass. See the kernel.
+
+    vol (D,H,W), y (V,nv,nu), P (V,3,4), dgeom (V,K,12) with K <= 8: for every view the
+    tangent of (src, mod, rowv, colv) -- in that order, 3 components each -- along K
+    directions. Returns fp64 (H (V,K,K), g (V,K), sse (V,)) as SUMS over the detector:
+    H = J J^T, g = J r, sse = r.r with r = A(vol; P) - y and J the K x pixels Jacobian.
+    """
+    if abs(dx - dy) > 1e-9 or abs(dz - dx) > 1e-9:
+        raise ValueError(f"the Joseph kernel assumes an isotropic voxel, got {dx}, {dy}, {dz}")
+    D, H, W = vol.shape
+    V, nv, nu = y.shape
+    K = dgeom.shape[1]
+    if W != H or P.shape != (V, 3, 4) or dgeom.shape != (V, K, 12) or not 1 <= K <= GN_DIRS:
+        raise ValueError("expected a square in-plane grid, one P per view and (V, K<=8, 12) tangents")
+    arrs = _arrays32(P, u0, v_off)
+    dg = torch.zeros((V, GN_DIRS, 12), device=vol.device, dtype=torch.float32)
+    dg[:, :K] = dgeom
+    nprog = triton.cdiv(nv * nu, block)
+    out = torch.empty((V, nprog, GN_OUT), device=vol.device, dtype=torch.float32)
+    _joseph_gn_kernel[(nprog, V)](
+        stack_transposed(vol.contiguous().to(torch.float32)), y.contiguous().to(torch.float32), out,
+        *arrs, dg, nv, nu, W, D, H * W, nprog,
+        float(dx), float(dz), float(du), float(dv),
+        float(-0.5 * (nu - 1) * du), float(-0.5 * (nv - 1) * dv),
+        float(-0.5 * (W - 1) * dx), float(-0.5 * (D - 1) * dz), BLOCK=block)
+    total = out.sum(dim=1, dtype=torch.float64)
+    return (total[:, :64].reshape(V, 8, 8)[:, :K, :K], total[:, 64:64 + K], total[:, 72])
+
+
 def modular_arrays_jvp(P: torch.Tensor, dP: torch.Tensor, u0: float, v_off: float):
     """(arrays, d/ds arrays) of the modular decomposition along Pdot, fp64 -> fp32.
 
@@ -1045,6 +1237,28 @@ def leap_forward_model(vol, P, *, nv, nu, dx, dy, dz, du, dv, u0=0.0, v_off=0.0,
     return g
 
 
+def leap_forward_residual(stacked_vol, y, arrs, *, D, H, W, dx, dz, du, dv, block=256):
+    """y - A(vol; geometry) for ONE geometry set, the residual formed inside the ray pass.
+
+    The ordered-subsets image update's forward half. `stacked_vol` is `stack_transposed(vol)`
+    and `arrs` the fp32 (src, mod, rowv, colv) of the subset's views (`_arrays32`): both are
+    the caller's to cache, because a subset sweep repeats the same geometry on a new volume.
+    y (V,nv,nu) -> (V,nv,nu). The value is the transcription of the pinned Joseph forward
+    (~1e-4 from the vendored texture path) and beats the library on SMALL view sets, where
+    its per-call volume upload dominates: 36 views of 256^3 measure 18.4 ms against 24.4 ms.
+    """
+    V, nv, nu = y.shape
+    if W != H or abs(dz - dx) > 1e-9:
+        raise ValueError("the Joseph kernel needs a square in-plane grid and an isotropic voxel")
+    out = torch.empty_like(y)
+    _leap_joseph_kernel[(triton.cdiv(nv * nu, block), V)](
+        stacked_vol, y, out, *arrs, nv, nu, W, D, H * W,
+        float(dx), float(dz), float(du), float(dv),
+        float(-0.5 * (nu - 1) * du), float(-0.5 * (nv - 1) * dv),
+        float(-0.5 * (W - 1) * dx), float(-0.5 * (D - 1) * dz), BLOCK=block, MODE=3)
+    return out
+
+
 def leap_grad_geom(vol, gout, P_view, *, nv, nu, dx, dz, du, dv, u0=0.0, v_off=0.0,
                    kind="JOSEPH"):
     """d<gout, LEAP(vol; geom)>/d(src, mod, rowv, colv) for ONE geometry set.
@@ -1082,3 +1296,207 @@ def leap_grad_P(vol, gout, P, *, dx, dy, dz, du, dv, u0=0.0, v_off=0.0):
             gPb, = torch.autograd.grad(arrs, Pb, grad_outputs=gs)
         gP[b] = gPb.to(torch.float32)
     return gP
+
+
+# ======================================================================================
+# FUSED L2 VALUE + GEOMETRY GRADIENT (2026-12-11, estimator acceleration)
+# ======================================================================================
+#
+# The estimator's inner iteration used to march every ray TWICE: LEAP's texture forward for the
+# value, then `_leap_joseph_kernel` MODE 2 for d<gout, A>/d(geom) with gout = 2 (A - y) / N. The
+# second march already accumulates the value S_tot, so one march can do both: accumulate the six
+# per-ray partials UNWEIGHTED (as `_joseph_gn_kernel` does), form the residual at the end of the
+# ray, and weight by it. Per program partial sums, reduced in fp64 on the host: no atomics, so
+# the gradient is deterministic (MODE 2's fp64 atomics are not).
+#
+# WHAT CHANGES NUMERICALLY. The VALUE is this transcription's, not LEAP's texture unit (~1e-4
+# relative, `leap_forward_residual`'s docstring); the gradient formula is MODE 2's with the residual
+# factored out of the march (rounding only). Gate: scripts/gate_fused_estimator_l2.py.
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _joseph_l2grad_kernel(vol_ptr, y_ptr, out_ptr,
+                              src_ptr, mod_ptr, rowv_ptr, colv_ptr,
+                              nv, nu, NP, D, HW, NPROG,
+                              dx, dz, du, dv, u0g, v0g, b0, z0,
+                              BLOCK: tl.constexpr):
+        """r = A(vol; geom) - y per pixel; out[view, prog] = [ sum r * dA/d(src, mod, rowv, colv)
+        (12) | sum r^2 ]. The d/dgeom layout is `_leap_joseph_kernel` MODE 2's (gout = r)."""
+        view = tl.program_id(1)
+        pid = tl.program_id(0)
+        pix = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = pix < nv * nu
+        m = pix // nu
+        n = pix - m * nu
+
+        px = tl.load(src_ptr + view * 3 + 0)
+        py = tl.load(src_ptr + view * 3 + 1)
+        pz = tl.load(src_ptr + view * 3 + 2)
+        cx = tl.load(mod_ptr + view * 3 + 0)
+        cy = tl.load(mod_ptr + view * 3 + 1)
+        cz_ = tl.load(mod_ptr + view * 3 + 2)
+        vx = tl.load(rowv_ptr + view * 3 + 0)
+        vy = tl.load(rowv_ptr + view * 3 + 1)
+        vz = tl.load(rowv_ptr + view * 3 + 2)
+        ux = tl.load(colv_ptr + view * 3 + 0)
+        uy = tl.load(colv_ptr + view * 3 + 1)
+        uz = tl.load(colv_ptr + view * 3 + 2)
+
+        t_r = m.to(tl.float32) * dv + v0g
+        s = n.to(tl.float32) * du + u0g
+
+        rx = (cx + ux * s + vx * t_r) - px
+        ry = (cy + uy * s + vy * t_r) - py
+        rz = (cz_ + uz * s + vz * t_r) - pz
+
+        ydom = tl.abs(ry) > tl.abs(rx)
+        r_a = tl.where(ydom, ry, rx)
+        r_b = tl.where(ydom, rx, ry)
+        p_a = tl.where(ydom, py, px)
+        p_b = tl.where(ydom, px, py)
+        inv_ra = 1.0 / r_a
+        j0 = tl.where(r_a > 0.0, 0, NP - 1)
+
+        nrm = tl.sqrt(rx * rx + ry * ry + rz * rz)
+        abs_ra = tl.abs(r_a)
+        L = dx * nrm / abs_ra
+
+        S_tot = tl.zeros((BLOCK,), dtype=tl.float32)
+        a_a = tl.zeros((BLOCK,), dtype=tl.float32)
+        a_b = tl.zeros((BLOCK,), dtype=tl.float32)
+        a_z = tl.zeros((BLOCK,), dtype=tl.float32)
+        e_a = tl.zeros((BLOCK,), dtype=tl.float32)
+        e_b = tl.zeros((BLOCK,), dtype=tl.float32)
+        e_z = tl.zeros((BLOCK,), dtype=tl.float32)
+
+        for j in range(0, NP):
+            w_j = j * dx + b0
+            lam = (w_j - p_a) * inv_ra
+            cb = (p_b + lam * r_b - b0) / dx
+            cz = (pz + lam * rz - z0) / dz
+            ibf = tl.floor(cb)
+            izf = tl.floor(cz)
+            wb = cb - ibf
+            wz = cz - izf
+            ib = ibf.to(tl.int32)
+            iz = izf.to(tl.int32)
+            okc0 = (ib >= 0) & (ib < NP)
+            okc1 = (ib + 1 >= 0) & (ib + 1 < NP)
+            okz0 = (iz >= 0) & (iz < D)
+            okz1 = (iz + 1 >= 0) & (iz + 1 < D)
+            voff = tl.where(ydom, 0, D * NP * NP).to(tl.int64)      # coalesced gather
+            fl00 = voff + iz.to(tl.int64) * HW + (j * NP).to(tl.int64) + ib.to(tl.int64)
+            f00 = tl.load(vol_ptr + fl00, mask=mask & okz0 & okc0, other=0.0)
+            f10 = tl.load(vol_ptr + fl00 + 1, mask=mask & okz0 & okc1, other=0.0)
+            f01 = tl.load(vol_ptr + fl00 + HW, mask=mask & okz1 & okc0, other=0.0)
+            f11 = tl.load(vol_ptr + fl00 + 1 + HW, mask=mask & okz1 & okc1, other=0.0)
+            S = (1.0 - wb) * (1.0 - wz) * f00 + wb * (1.0 - wz) * f10 \
+                + (1.0 - wb) * wz * f01 + wb * wz * f11
+            wgt = tl.where(j == j0, 0.5, 1.0)
+            S_tot += wgt * S
+            gb = wgt * ((1.0 - wz) * (f10 - f00) + wz * (f11 - f01)) / dx
+            gz = wgt * ((1.0 - wb) * (f01 - f00) + wb * (f11 - f10)) / dz
+            a_b += gb
+            a_z += gz
+            blam = gb * r_b + gz * rz
+            e_b += gb * lam
+            e_z += gz * lam
+            a_a -= blam * inv_ra
+            e_a -= blam * lam * inv_ra
+
+        res = tl.where(mask, L * S_tot - tl.load(y_ptr + (view * nv * nu).to(tl.int64) + pix,
+                                                  mask=mask, other=0.0), 0.0)
+        sgn_a = tl.where(r_a >= 0.0, 1.0, -1.0)
+        bp_a = L * a_a
+        bp_b = L * a_b
+        bp_z = L * a_z
+        br_a = L * e_a + S_tot * dx * (r_a / (abs_ra * nrm) - nrm * sgn_a / (r_a * r_a))
+        br_b = L * e_b + S_tot * dx * r_b / (abs_ra * nrm)
+        br_z = L * e_z + S_tot * dx * rz / (abs_ra * nrm)
+        br_x = tl.where(ydom, br_b, br_a)
+        br_y = tl.where(ydom, br_a, br_b)
+        bp_x = tl.where(ydom, bp_b, bp_a)
+        bp_y = tl.where(ydom, bp_a, bp_b)
+        zero = tl.zeros((BLOCK,), dtype=tl.float32)
+        # weight by the residual; masked lanes may hold non-finite partials, so select, not multiply
+        wbr_x = tl.where(mask, res * br_x, zero)
+        wbr_y = tl.where(mask, res * br_y, zero)
+        wbr_z = tl.where(mask, res * br_z, zero)
+        ob = out_ptr + (view.to(tl.int64) * NPROG + pid) * 13
+        tl.store(ob + 0, tl.sum(tl.where(mask, res * bp_x, zero) - wbr_x))
+        tl.store(ob + 1, tl.sum(tl.where(mask, res * bp_y, zero) - wbr_y))
+        tl.store(ob + 2, tl.sum(tl.where(mask, res * bp_z, zero) - wbr_z))
+        tl.store(ob + 3, tl.sum(wbr_x))
+        tl.store(ob + 4, tl.sum(wbr_y))
+        tl.store(ob + 5, tl.sum(wbr_z))
+        tl.store(ob + 6, tl.sum(t_r * wbr_x))
+        tl.store(ob + 7, tl.sum(t_r * wbr_y))
+        tl.store(ob + 8, tl.sum(t_r * wbr_z))
+        tl.store(ob + 9, tl.sum(s * wbr_x))
+        tl.store(ob + 10, tl.sum(s * wbr_y))
+        tl.store(ob + 11, tl.sum(s * wbr_z))
+        tl.store(ob + 12, tl.sum(res * res))
+
+
+def modular_arrays_torch_nosync(P: torch.Tensor, u0: float, v_off: float):
+    """`modular_arrays_torch` with `linalg.solve_ex`: the same LU solve without the host sync that
+    `linalg.solve` spends on its error check (one per call, ~1 ms of CPU stall in the estimator's
+    inner loop). Rigid P is never singular; the caller is the fused estimator path only."""
+    M, p4 = P[..., :3], P[..., 3]
+    C = torch.linalg.solve_ex(M, -p4.unsqueeze(-1))[0].squeeze(-1)
+    sdd = M[..., 0, :].norm(dim=-1)
+    e_u = M[..., 0, :] / sdd[..., None]
+    e_v = M[..., 1, :] / sdd[..., None]
+    e_n = M[..., 2, :]
+    mod = C + sdd[..., None] * e_n + u0 * e_u + v_off * e_v
+    return C, mod, e_v, e_u
+
+
+def leap_l2_partials(stacked_vol, y, arrs, *, D, H, W, dx, dz, du, dv, block=256):
+    """One march of the pinned Joseph model: per view (fp64) the residual sum of squares and the
+    12-vector sum r * dA/d(src, mod, rowv, colv), r = A(vol) - y. `stacked_vol` is
+    `stack_transposed(vol)` (the caller caches it across iterations), `arrs` the fp32
+    (src, mod, rowv, colv) of y's views. Returns (sse (V,), g12 (V, 12))."""
+    if W != H or abs(dz - dx) > 1e-9:
+        raise ValueError("the Joseph kernel needs a square in-plane grid and an isotropic voxel")
+    V, nv, nu = y.shape
+    src, mod, rowv, colv = arrs
+    nprog = triton.cdiv(nv * nu, block)
+    out = torch.empty((V, nprog, 13), device=y.device, dtype=torch.float32)
+    _joseph_l2grad_kernel[(nprog, V)](
+        stacked_vol, y, out, src, mod, rowv, colv,
+        nv, nu, W, D, H * W, nprog,
+        float(dx), float(dz), float(du), float(dv),
+        float(-0.5 * (nu - 1) * du), float(-0.5 * (nv - 1) * dv),
+        float(-0.5 * (W - 1) * dx), float(-0.5 * (D - 1) * dz), BLOCK=block)
+    total = out.sum(dim=1, dtype=torch.float64)
+    return total[:, 12], total[:, :12]
+
+
+class JosephL2Loss(torch.autograd.Function):
+    """mean((A(vol; P) - y)^2) and its gradient in P from ONE march. Differentiable in P only (the
+    estimator never needs d/dvol). P (V,3,4) fp32; y (V,nv,nu) fp32 contiguous."""
+
+    @staticmethod
+    def forward(ctx, P, stacked_vol, y, D, H, W, dx, dz, du, dv, u0, v_off):
+        with torch.no_grad():
+            arrs = tuple(a.to(torch.float32).contiguous()
+                         for a in modular_arrays_torch_nosync(P.detach().to(torch.float64), u0, v_off))
+        sse, g12 = leap_l2_partials(stacked_vol, y, arrs, D=D, H=H, W=W, dx=dx, dz=dz,
+                                    du=du, dv=dv)
+        n = y.numel()
+        ctx.save_for_backward(P)
+        ctx.g12, ctx.n, ctx.u0, ctx.v_off = g12, n, u0, v_off
+        return (sse.sum() / n).to(torch.float32)
+
+    @staticmethod
+    def backward(ctx, gl):
+        P, = ctx.saved_tensors
+        gs = ctx.g12 * (2.0 / ctx.n) * gl.to(torch.float64)
+        with torch.enable_grad():
+            Pb = P.detach().to(torch.float64).requires_grad_(True)
+            arrs = modular_arrays_torch_nosync(Pb, ctx.u0, ctx.v_off)
+            gP, = torch.autograd.grad(arrs, Pb, grad_outputs=(gs[:, 0:3], gs[:, 3:6],
+                                                              gs[:, 6:9], gs[:, 9:12]))
+        return (gP.to(P.dtype),) + (None,) * 11

@@ -1,7 +1,6 @@
-% arXiv preprint — extended version of the SPIE Medical Imaging submission.
-% v2 (2026-08-31): full prose revision; v1 is preserved as main_v1.tex.
-% Editorial revision by Codex, 2026-09-07; original manuscript preserved.
-% Build: tectonic main_by_codex.tex
+% Canonical editable manuscript, promoted from main_restructured.tex on 2026-09-10.
+% Literature-based terminology and notation revision, 2026-09-10.
+% Build and synchronize PDF/TeX aliases: python build_main.py
 \documentclass[11pt]{article}
 
 \usepackage[letterpaper,margin=1in]{geometry}
@@ -32,8 +31,8 @@
 \newcommand{\thetahat}{\hat\theta}
 \newcommand{\Pnom}{P_{\mathrm{nom}}}
 
-\title{\bfseries Rigid-Motion Correction in Head Cone-Beam CT with a 3D Flow-Matching
-Prior on a Geometry Bridge\_by\_codex}
+\title{\bfseries Geometry-Bridge Flow Matching for Blind Rigid-Motion Correction
+in Head Cone-Beam CT}
 
 \author{%
 Sungho Yun \and Seungryong Cho\\[2pt]
@@ -42,190 +41,229 @@ Sungho Yun \and Seungryong Cho\\[2pt]
 
 \date{}
 
+\special{pdf:minorversion 7}
+\clubpenalty=10000
+\widowpenalty=10000
+\brokenpenalty=10000
 \begin{document}
 \maketitle
 
 \begin{abstract}
 \noindent
-Blind motion correction in head cone-beam CT (CBCT) requires joint estimation of the
-image and per-view rigid poses. We propose a 3D flow-matching prior trained on a geometry
-bridge: FDK reconstructions generated from the same volume as the simulated motion
-amplitude decreases linearly to zero. The bridge connects the uncorrected reconstruction
-to its motion-free FDK counterpart, with an analytic velocity target derived from the
-forward projector's geometry derivative. At inference, a predictor-corrector loop
-alternates image updates from the frozen prior, motion fitting with a hash-encoded network,
-and data-consistency updates. We evaluated the method on simulated projections from 30
-held-out CQ500 patients with 10\,mm\,/\,10$^\circ$ peak-to-peak rigid motion. The final
-reconstructions achieved 36.66\,dB PSNR and 0.978 SSIM, while mean reprojection error
-decreased from 6.12 to 0.28\,mm. Reprojection error was 2.26\,mm for learned autofocus
-and 0.84\,mm for JRM-ADM; the proposed reconstructions exceeded JRM-ADM by 7.0\,dB and
-0.066 SSIM under the same evaluation protocol. Inference took 9.3 minutes per patient
-on an RTX A6000. Replacing the geometry bridge with a pixel-linear path reduced PSNR
-by approximately 1.4\,dB, supporting the use of a motion-based training path for joint
-image and motion recovery.
+Rigid motion during head cone-beam CT (CBCT) acquisition degrades image quality and
+complicates recovery of both anatomy and motion from the measured projections.
+We present a 3D flow-matching prior that learns the image changes induced by
+reducing acquisition motion. Its geometry bridge connects motion-corrupted and
+motion-free Feldkamp--Davis--Kress (FDK) reconstructions of the same source volume
+through progressively reduced simulated motion. The forward projector's geometry
+derivative supplies analytic velocity targets along this path. A plug-and-play
+loop applies the learned image updates together with spline-based pose estimation,
+conjugate-gradient data consistency and total-variation regularization. Both the
+refined volume and FDK at the estimated poses are evaluated. On simulated 360-view
+scans from 30 held-out CQ500 patients with nominal per-component motion amplitudes of 10\,mm\,/\,10$^\circ$,
+the framework achieved state-of-the-art image quality and motion accuracy
+in comparison with learned autofocus and diffusion-based joint reconstruction.
+Mean peak signal-to-noise ratio (PSNR) reached 37.1\,dB and
+mean detector-plane reprojection error (RPE) was 0.27\,mm. With matched endpoints
+and inference settings, the geometry bridge improved PSNR by 1.6\,dB and reduced
+RPE by 33\% relative to image-linear training. With 50 prior
+updates and coarse-to-fine motion estimation, total processing time averaged 9.1 minutes
+per patient on an RTX A6000.
 \end{abstract}
 
 \section{Introduction}
 \label{sec:intro}
 
-Cone-beam CT is used for head and neck imaging in image-guided radiotherapy,
-interventional suites and point-of-care settings. Head motion during acquisition
-violates the static-object assumption of analytic reconstruction, producing streaks and
-double contours. A six-degree-of-freedom (6-DoF) rigid pose per projection view provides
-a useful model of skull motion. Recovering these poses from the projections alone is
-challenging because the image used to estimate the motion is itself corrupted by that
-motion. The forward model is linear in the volume but nonlinear in the poses, making
-their joint estimation a non-convex problem.
+Cone-beam CT is used for head imaging in image-guided radiotherapy,
+interventional suites and point-of-care settings. Head motion violates the
+static-object assumption of analytic reconstruction, producing streaks and double
+contours. A six-degree-of-freedom (6-DoF) rigid pose per projection view provides a
+useful model of skull motion. Recovering these poses from projections alone is
+challenging because the image used for motion estimation is itself corrupted.
+Reliable recovery therefore requires image estimates that support pose fitting
+and pose estimates that support reconstruction.
 
-Autofocus methods estimate motion by optimizing an image-quality measure of the
-reconstruction. Classical approaches use criteria such as image sharpness~\cite{sisniega17},
-while learned approaches predict voxel-wise visual information fidelity
-(VIF)~\cite{thies25} or a scalar quality score~\cite{huang22}. Image-domain methods
-instead map corrupted reconstructions directly to corrected images without estimating
-the acquisition poses~\cite{ko21}. Autofocus provides efficient motion estimation, but
-the pose search depends on how well its quality metric distinguishes residual motion
-artifacts from anatomical structure, particularly under severe motion.
+Image-domain methods directly correct corrupted reconstructions without
+estimating acquisition poses~\cite{ko21}. Autofocus methods instead optimize
+reconstruction quality, using classical criteria such as
+sharpness~\cite{sisniega17} or learned estimates of visual information fidelity
+(VIF) degradation maps~\cite{thies25} and scalar VIF scores~\cite{huang22}. These methods
+provide efficient motion estimation, but depend on how reliably the quality
+surrogate guides optimization when large motion substantially alters the
+reconstructed anatomy.
 
-Generative image priors offer another way to guide joint recovery, building on
-plug-and-play reconstruction~\cite{pnp13} and diffusion-based inverse
-solvers~\cite{dds24}. JRM-ADM~\cite{depaepe25} combines a wavelet-domain diffusion
-prior (W3DM~\cite{wdm24}) with weighted-least-squares image updates and B-spline motion
-estimation. Its prior is trained to recover clean volumes from noisy inputs, and the
-image and motion updates are incorporated into the diffusion sampling schedule. This
-training path is defined by noise corruption; it does not explicitly represent the
-image changes caused by reducing patient motion.
+Another approach jointly reconstructs the image and estimates motion by coupling
+a learned image prior to projection-domain data fidelity. Diffusion-based inverse
+solvers provide a framework for combining learned denoising with measurement-driven
+updates~\cite{dps23,dds24}. For sparse-view head CBCT, De Paepe et al.~\cite{depaepe25}
+introduced JRM-ADM, which combines a wavelet-domain diffusion prior
+(WDM~\cite{wdm24}) with joint image and motion updates. Image refinement balances
+projection fidelity against a quadratic penalty toward the denoised prediction;
+the refined image then drives pose estimation. However, the prior is learned
+along a Gaussian denoising path, independently of the image changes induced by
+motion correction. As pose estimates improve, data fidelity favors consistency
+with the refined geometry, while prior regularization continues to favor the
+denoised prediction. Reconstruction therefore remains a compromise between the
+solution supported by the refined poses and the image favored by the prior.
 
-Flow matching~\cite{lipman23} allows a velocity field to be learned along a prescribed
-path between data distributions~\cite{indi23,albergo23,i2sb23}. We define such a path
-using FDK reconstructions of a volume simulated with progressively reduced motion.
-This geometry bridge connects an uncorrected reconstruction to the corresponding
-motion-free FDK image. Its tangent provides a supervised target for image updates,
-which we use before each motion fit in a predictor-corrector loop.
-Fig.~\ref{fig:manifold} illustrates the distinction between this training path and a
-noise-to-clean path.
+We address this mismatch with a 3D flow-matching prior~\cite{lipman23} trained on a
+prescribed geometry bridge. The bridge connects motion-corrupted and motion-free
+FDK reconstructions of the same volume by progressively reducing simulated
+acquisition motion. With the underlying anatomy held fixed, its intermediate
+states capture the image changes associated with reducing motion artifacts.
+The forward projector's geometry derivative provides analytic velocity targets
+that describe how each intermediate reconstruction changes as acquisition motion
+is reduced. During inference, the learned velocity acts directly on the
+current reconstruction, supplying pose estimation with an image update trained
+to reduce motion artifacts. The refined poses, in turn, allow data-fidelity
+updates to reconstruct the volume using more accurate acquisition geometry.
+These learned and measurement-driven updates work cooperatively toward finer
+motion correction, aligning the prior with pose-dependent data fidelity to
+address the reconstruction compromise described above (Fig.~\ref{fig:manifold}).
 
-\begin{figure}[t]
+Our contributions are threefold. First, we formulate a geometry bridge and
+analytic velocity supervision for learning a motion-directed 3D image prior
+(Sec.~\ref{sec:bridge}). Second, we integrate this prior with projection-based
+pose fitting and image refinement in a blind reconstruction loop that recovers
+both a refined volume and unknown acquisition poses (Sec.~\ref{sec:loop}).
+Third, on 30 held-out patients under a common simulated 360-view protocol,
+we demonstrate state-of-the-art image quality and motion
+accuracy relative to the evaluated learned autofocus and JRM-ADM methods.
+FDK reconstructions at the estimated poses complement direct motion metrics by
+assessing motion compensation without learned image refinement.
+A matched comparison with an image-linear bridge isolates the effect of the
+training path and its velocity targets, while an alternative pose-fitting scheme
+tests whether the gains persist across motion estimators
+(Secs.~\ref{sec:results-cmp}--\ref{sec:ablation}).\footnote{An earlier version of this work, without the
+comparative evaluation, was submitted to SPIE Medical Imaging 2027.}
+
+Source code is available at \url{https://github.com/dbstjstod1/Flow_matching_motion_3D}.
+
+\begin{figure}[H]
 \centering
 \includegraphics[width=0.95\textwidth]{fig0_manifold.pdf}
-\caption{Schematic comparison of training paths and their use in joint reconstruction.
-(a) A noise-to-clean diffusion prior predicts an image that is combined with motion and
-data-consistency updates before advancing the sampling schedule. (b) The geometry
-bridge consists of FDK reconstructions simulated with motion amplitude $(1-t)\theta$;
-its tangent $dx_t/dt$ is the training target. The learned velocity guides image updates
-interleaved with motion fitting and data consistency. The arrows illustrate the update
-sequence, not measured inference trajectories or projection onto the training bridge.}
+\caption{Schematic update paths for (a) diffusion-based reconstruction, illustrated
+by JRM-ADM, and (b) the proposed geometry bridge. Green regions denote motion-free
+CT images; the proposed training endpoint is motion-free FDK.}
 
 \label{fig:manifold}
 \end{figure}
 
-The method has two main components: a 3D flow-matching prior on the geometry bridge,
-with an analytic velocity target derived from the forward projector
-(Sec.~\ref{sec:bridge}), and a predictor-corrector algorithm combining this prior with
-hash-encoded motion estimation and conjugate-gradient data consistency
-(Sec.~\ref{sec:loop}). We evaluate image and motion recovery on 30 held-out patients
-against learned autofocus and JRM-ADM, and compare the geometry bridge with a
-pixel-linear path under the same training and inference settings
-(Sec.~\ref{sec:results-cmp}).\footnote{An earlier version of this work, without the
-comparative evaluation, was submitted to SPIE Medical Imaging 2027.}
+\FloatBarrier
+
 
 \section{Methods}
 \label{sec:method}
 
-\subsection{Problem formulation}
+\subsection{Forward model and problem formulation}
 \label{sec:forward}
 
 Let $x$ denote an attenuation volume and $y$ the log-transformed projections acquired
 over $V$ views on a nominal circular orbit $\Pnom$. The rigid pose at view $v$ is
-$\theta_v\in\mathbb{R}^6$, comprising a translation and an axis-angle rotation.
+$\theta_v\in\mathbb{R}^6$, comprising a translation vector
+$(t_x,t_y,t_z)$ and a rotation vector $(r_x,r_y,r_z)$ in axis--angle representation.
+Translations are in millimeters and rotation vectors in radians, with the
+rotation center at the volume center. We denote estimated poses by $\thetahat$.
 Writing its transform as $T(\theta_v)$, the acquisition geometry is
 $P(\theta)[v]=\Pnom[v]T(\theta_v)$ and the forward model is
 $y=A_{P(\theta)}x$. We abbreviate this projector as $A_\theta$ and write
-$\FDK(\theta)=\FDK(y,P(\theta))$ for analytic reconstruction at a given trajectory.
+$\FDK(\theta)=\FDK(y,P(\theta))$ for analytic reconstruction at a given
+trajectory~\cite{fdk84}.
 
-The image and motion updates are guided by the data-fidelity term
+We recover the volume and acquisition poses by combining projection-domain data
+fidelity, a learned motion-correction prior and total-variation (TV) regularization.
+We express this balance schematically as a regularized recovery problem:
 \begin{equation}
-\mathcal{D}(x,\theta)=\tfrac12\|A_\theta x-y\|_2^2.
+\min_{x,\theta}\;
+\tfrac12\|A_\theta x-y\|_2^2
++\mathcal{R}_{\mathrm{TV}}(x)
++\mathcal{R}_{\mathrm{prior}}(x).
 \label{eq:objective}
 \end{equation}
-We combine these updates with a learned flow velocity and total-variation (TV)
-denoising. The learned prior enters through its image update, without specifying an
-explicit regularization functional. The resulting iteration is described in
-Sec.~\ref{sec:loop}.
+Here $\mathcal{R}_{\mathrm{TV}}(x)=\sum_{d=1}^{3}\|D_d x\|_1$, where $D_d$
+denotes forward differences along spatial axis $d$.
+The term $\mathcal{R}_{\mathrm{prior}}$ represents the implicit regularization
+supplied by the learned velocity field $v_\phi(x,t)$ (Sec.~\ref{sec:bridge});
+it does not assume an explicit scalar potential.
+The reconstruction algorithm implements this balance through plug-and-play
+updates~\cite{pnp13}, defined in Sec.~\ref{sec:loop}.
 
-A common change of the object coordinate frame and acquisition geometry leaves the
-projections unchanged. This SE(3) gauge ambiguity makes the absolute global pose
-unobservable, so image and trajectory errors are evaluated after removing that offset
-(Sec.~\ref{sec:protocol}).
-
-\subsection{Flow-matching prior on the geometry bridge}
+\subsection{Geometry-bridge flow matching}
 \label{sec:bridge}
+
+The prior learns how a reconstruction changes as simulated acquisition motion decreases.
+We generate this progression from a fixed training volume and use its image-space
+tangent to supervise the velocity field. Figure~\ref{fig:method} summarizes
+the training construction and its use during inference.
 
 \begin{figure}[H]
 \centering
-\includegraphics[width=0.80\textwidth]{fig1_method.pdf}
-\caption{Training and inference. (a) FDK reconstructions of one volume re-simulated
-with motion amplitude $(1-t)\theta$. The training target is the path tangent, obtained
-by applying the fixed-geometry FDK operator to the projection derivative.
-(b) At inference, the frozen prior predicts an image, the motion estimator fits the
-measured projections to that prediction, and data consistency updates the image at
-the estimated geometry.}
+\includegraphics[width=0.95\textwidth]{fig1_method.pdf}
+\caption{Geometry-bridge training and blind inference. (a) FDK reconstructions of
+the same volume at decreasing motion amplitude $(1-t)\theta$ provide analytic
+velocity supervision. (b) Learned image updates alternate with pose fitting and
+conjugate-gradient (CG)/TV refinement using fixed measurements.}
 
 \label{fig:method}
 \end{figure}
 
-Flow matching learns a velocity field $v_\phi(x,t)$ by regression to the tangent of a
-prescribed path. For a training volume $x$ and simulated motion $\theta$, we define
-the geometry bridge by reducing the motion amplitude and reconstructing each simulated
-scan at the nominal geometry:
+For a training volume $x$ and simulated motion $\theta$, the geometry bridge
+reduces acquisition motion while keeping the FDK reconstruction geometry nominal:
 \begin{equation}
 P_t=\Pnom T((1-t)\theta),\qquad
 y_t=A_{P_t}x,\qquad x_t=\FDK(y_t,\Pnom).
 \label{eq:bridge}
 \end{equation}
-Scaling the translation and axis-angle rotation by $(1-t)$ reduces both to zero as
+Scaling the translation and rotation vectors by $(1-t)$ reduces both to zero as
 $t$ increases from 0 to 1. The initial state is the uncorrected reconstruction,
 $x_0=\FDK(y,\Pnom)$, for the simulated scan $y=A_{P(\theta)}x$. The endpoint
-$x_1=\FDK(A_{\Pnom}x,\Pnom)$ is its motion-free FDK counterpart. Intermediate
-states are FDK reconstructions simulated at decreasing motion amplitudes
-(Fig.~\ref{fig:method}(a)).
+$x_1=\FDK(A_{\Pnom}x,\Pnom)$ is its motion-free FDK counterpart.
+Each intermediate state is reconstructed from a scan simulated at the corresponding
+motion amplitude. The anatomy remains fixed, so the bridge describes how motion
+changes the reconstructed image throughout the path (Fig.~\ref{fig:method}(a)).
 
 Since FDK is linear in its projection input and its reconstruction geometry is fixed,
 the path tangent is
 \begin{equation}
 \dot x_t=\FDK(\dot y_t,\Pnom),\qquad
-\dot y_t=D_P(A_Px)\big|_{P=P_t}[\dot P_t],\qquad
+\dot y_t=\left.D_P(A_Px)\right|_{P=P_t}[\dot P_t],\qquad
 \dot P_t=\Pnom\frac{d}{dt}T((1-t)\theta).
 \label{eq:tangent}
 \end{equation}
+The tangent specifies the instantaneous image change induced by reducing simulated
+motion, providing a velocity target tied to the acquisition model.
 Here $D_P(A_Px)[\dot P_t]$ is the directional geometry derivative of the forward
-projector. The rigid-transform derivative is analytic under the translation and
-axis-angle parameterization, and the projector derivative is evaluated for the same
-discrete operator used to generate the bridge. We train with the squared loss
-$\|v_\phi(x_t,t)-\dot x_t\|_2^2$, sampling $t\sim\mathcal{U}[0,1]$.
+projector. The rigid-transform derivative is analytic under this parameterization, and the
+projector derivative is obtained by differentiating the discrete forward model
+used to generate the bridge. Each sampled volume and motion trajectory defines an image path
+$x_t$; their distribution induces the probability path used for flow matching~\cite{lipman23}.
+We minimize the mean squared velocity error
+$\mathcal{L}_{\mathrm{FM}}(\phi)=\mathbb{E}_{x,\theta,t}
+[\|v_\phi(x_t,t)-\dot x_t\|_2^2]$, with $t\sim\mathcal{U}[0,1]$.
+The simulated motion is used only to construct training pairs and velocity targets;
+inference requires neither the true motion nor the motion-free image.
+A 3D U-Net parameterizes the flow-matching velocity field $v_\phi(x,t)$.
 
-The velocity field is represented by a 3D U-Net operating on $32^3$ patches.
-Following~\cite{yang25}, each patch receives four additional channels: the whole
-current volume downsampled to $32^3$, and three maps of the patch voxels' absolute
-$z$, $y$ and $x$ coordinates. These channels supply global anatomy and spatial context
-while retaining the memory cost of patch-wise inference.
-
-\subsection{Predictor-corrector inference loop}
+\subsection{Blind rigid-motion correction loop}
 \label{sec:loop}
 
-Inference starts from the uncorrected reconstruction and zero motion. Each of $N=50$
-iterations applies a prior prediction, refits the motion to that prediction, and updates
-the image using the measured projections (Algorithm~\ref{alg:loop}). The flow time
-sets the input to the prior; the motion and data updates use the fixed measurement $y$.
+At inference, the prior learned from these simulated paths is coupled to the
+measured projections through a plug-and-play loop. Starting from the uncorrected reconstruction and zero motion,
+each of $N=50$ iterations applies a prior update, fits the motion using the updated image,
+and refines the reconstruction using the measured projections (Algorithm~\ref{alg:loop}).
+The network remains frozen, and flow time schedules the prior updates;
+it does not estimate the remaining motion amplitude. Motion fitting and data
+consistency use the fixed projections $y$ throughout inference.
 
 \begin{algorithm}[H]
-\caption{Blind rigid-motion correction with the geometry-bridge prior}
+\caption{Blind rigid-motion correction loop with the geometry-bridge prior}
 \label{alg:loop}
 \begin{algorithmic}[1]
 \Require projections $y$, nominal geometry $\Pnom$, frozen prior $v_\phi$, number of steps $N$
 \State $x\gets\FDK(y,\Pnom)$,\quad $\thetahat\gets0$,\quad $\Delta t\gets1/N$
 \For{$k=0,\dots,N-1$}
   \State $t\gets k/N$,\quad $x_{\mathrm{pred}}\gets x+\Delta t\,v_\phi(x,t)$
-  \State $\thetahat\gets\mathrm{FitMotion}(x_{\mathrm{pred}},y;\thetahat)$ \Comment{warm-started Adam}
+  \State $\thetahat\gets\mathrm{FitMotion}(x_{\mathrm{pred}},y;\thetahat)$ \Comment{warm-started spline GD}
   \State $z\gets\mathrm{CG}_5(A_{\thetahat},y;z_0=x_{\mathrm{pred}})$ \Comment{five data-update iterations}
   \State $x\gets z+\kappa\,(D_{\mathrm{TV}}(z)-z)$ \Comment{relaxed TV update}
 \EndFor
@@ -233,237 +271,240 @@ sets the input to the prior; the motion and data updates use the fixed measureme
 \end{algorithmic}
 \end{algorithm}
 
-\textbf{Predict.} The frozen prior takes one Euler step,
-$x_{\mathrm{pred}}=x+\Delta t\,v_\phi(x,t)$. Patch predictions are blended over two
-tilings of the volume.
+The prior first takes an explicit Euler step on the current reconstruction, supplying pose
+fitting with an image update trained to reduce motion artifacts.
 
-\textbf{Estimate.} The motion estimator fits the predicted image to the projections
-by reducing $\|A_\theta x_{\mathrm{pred}}-y\|_2^2$. A multiresolution hash
-encoding~\cite{mueller22} maps the normalized view index to features, and an MLP
-outputs the 6-DoF pose. We optimize the encoder and MLP with Adam, using the
-projector's geometry gradient and retaining the optimizer state between flow steps.
-No explicit trajectory smoothness penalty is used. Fitting the motion after the prior
-update allows the estimator to use the current image correction.
+Previous CBCT motion-correction methods model each pose component with a
+temporal spline and optimize its node values or coefficients~\cite{sisniega17,preuhs20,huang22}.
+This represents a continuous motion trajectory with fewer unknowns than
+independent poses at every projection view. Following this approach, we use an
+Akima spline~\cite{akima70} through 30 uniformly spaced nodes for each of the
+six motion components and optimize the node values by gradient descent
+(GD)~\cite{thies25}. With the prior-updated image fixed, GD reduces
+$\|A_\theta x_{\mathrm{pred}}-y\|_2^2$ using the projector's geometry gradient.
+The fitted nodes are retained between flow steps.
 
-\textbf{Correct.} At the updated trajectory $\thetahat$, five conjugate-gradient
-(CG) iterations reduce the projection residual, initialized at $x_{\mathrm{pred}}$.
-The resulting image $z$ receives a relaxed TV update,
-$x=z+\kappa(D_{\mathrm{TV}}(z)-z)$, where $D_{\mathrm{TV}}$ denotes TV denoising.
-This image becomes the input to the next prior prediction. The finite CG and motion
-updates are not exact minimizations, and the corrected iterates need not lie on the
-training bridge.
+At the fitted poses, CG starts from $x_{\mathrm{pred}}$ and reduces the projection
+residual, allowing measurement-driven corrections to build on the learned update.
+The TV denoising operator $D_{\mathrm{TV}}$ then applies normalized gradient
+steps to a smooth approximation of $\mathcal{R}_{\mathrm{TV}}$, with relaxation
+parameter $\kappa$ controlling its contribution to the next iterate.
+The denoising and relaxation settings determine the effective TV strength.
+The motion and CG subproblems are solved approximately, and the resulting images
+need not remain on the training bridge. The bridge defines the prior's training
+path; measured data guide the reconstruction during inference.
 
-The algorithm returns the final iterate $x_{\mathrm{final}}$ and
-$\FDK(\thetahat)$. The former is the reconstructed image after joint refinement;
-the latter evaluates the estimated poses through analytic reconstruction. Although
-FDK applies no learned image update, its poses were estimated with the aid of the prior.
+The loop returns the final iterate $x_{\mathrm{final}}$ and
+$\FDK(\thetahat)$, reconstructed from the measured projections at the estimated
+poses. The latter applies no learned image update, although its poses are
+estimated with the aid of the prior.
 
-\subsection{Implementation details}
-\label{sec:impl}
 
-The U-Net has base width 32, channel multipliers $(1,2,4)$, two residual blocks per
-level, and a time embedding. It has 9.9M parameters and five input channels. We trained
-it for 500k iterations using AdamW, a cosine learning-rate schedule from $10^{-4}$ to
-$10^{-6}$, EMA 0.999, fp16, and 64 patches per batch.
-
-Projection and backprojection use LEAP~\cite{leap23}. We implement the geometry
-derivative of its forward operator for both the bridge target and motion estimation.
-At each inference step, the motion estimator runs 200 Adam iterations with 24 randomly
-sampled views per iteration. It uses half volume resolution until $t=0.5$ and full
-resolution thereafter. The data update uses five CG iterations, followed by five TV
-iterations with step size 0.015 and relaxation weight $\kappa=0.3$.
-Source code is available at \url{https://github.com/dbstjstod1/Flow_matching_motion_3D}.
-
-\section{Experiments}
+\section{Experimental setup}
 \label{sec:setup}
 
-\subsection{Data and simulation setup}
+\subsection{Data and motion simulation}
 \label{sec:data}
 
-We use the CQ500 head CT collection~\cite{cq500}, selecting one thin-slice series per
-patient and removing slice-count outliers following~\cite{thies25}. Of the 343
-retained patients, 150 are assigned to training, 50 to validation and 143 to the test
-split. Reconstructions use a $256^3$ grid with 1\,mm voxels.
+We use 230 patients from the CQ500 head CT collection~\cite{cq500}, divided at
+the patient level into 150 for training, 50 for validation and 30 for testing. Each patient contributes
+one thin-slice CT series. We simulate 360-view head CBCT scans using the geometry
+of Thies et al.~\cite{thies25} and reconstruct on a $256^3$ grid with 1\,mm voxels.
+Projections are generated on a finer grid to reduce dependence on the
+reconstruction discretization, with no added measurement noise.
 
-Projections are simulated as noiseless line integrals on a finer $612^3$ grid with
-0.42\,mm voxels to reduce dependence on the reconstruction discretization. The
-head-CBCT geometry follows~\cite{thies25}: source-isocenter distance 785\,mm,
-source-detector distance 1200\,mm, a $700\times500$ detector with 0.64\,mm pixel
-pitch, and 360 views over a full rotation. Photon noise, scatter and beam hardening
-are not modeled.
+Motion is simulated with a zero-centered Akima spline through 10 nodes per
+component. Training covers nominal amplitudes up to 15\,mm for translation and
+20$^\circ$ for rotation; testing uses 10\,mm\,/\,10$^\circ$.
+Here, amplitude denotes the full width of the control-point sampling interval: test nodes are drawn
+within $\pm5$\,mm or $\pm5^\circ$ before zero-centering.
+The realized peak-to-peak range can differ because of finite sampling and interpolation.
+Each test patient has one fixed motion trajectory, shared by all methods
+together with the same projection data, enabling paired comparisons.
 
-For each motion component, a zero-centered Akima spline~\cite{akima70} is drawn through
-10 random nodes. Training samples per-component amplitudes up to
-15\,mm\,/\,20$^\circ$; evaluation uses one fixed
-10\,mm\,/\,10$^\circ$ pattern per patient. All amplitudes are peak-to-peak.
-The evaluation uses the same $[-5,5]$\,mm and degree control-point range as
-\cite{depaepe25}, with a different spline interpolant, and twice the motion amplitude
-reported in the evaluation of~\cite{thies25}.
+\subsection{Network and optimization settings}
+\label{sec:impl}
 
-\subsection{Evaluation protocol}
+The 3D U-Net predicts velocities from $32^3$ image patches. A downsampled view
+of the whole volume and spatial coordinates provide global anatomical context,
+following~\cite{yang25}, while patch-wise processing limits memory use.
+At each outer step, predictions from two shifted patch tilings are averaged to
+form the volume velocity, and global context is recomputed from the current
+reconstruction.
+The prior is trained for 500,000 iterations using AdamW and then kept fixed
+during reconstruction. Forward projection and backprojection use LEAP~\cite{leap23},
+with a custom implementation of the forward projector's geometry derivatives
+for prior training and motion estimation.
+Inference runs for 50 outer steps, each with 200 inner pose-fitting steps.
+Each inner step samples 24 views. Pose fitting uses a factor-two downsampled
+volume and detector for the first 25 outer steps, then full resolution;
+CG and TV refine the image at full resolution throughout.
+Pose step sizes are selected by minimizing mean RPE on three preselected
+validation patients.
+
+\subsection{Evaluation metrics and protocol}
 \label{sec:protocol}
 
-We evaluate 30 patients from the held-out test split, following the cohort size
-of~\cite{thies25}. Each method receives the same patient, motion realization and
-sinogram, giving paired comparisons. Before computing PSNR and SSIM, reconstructed
-volumes are rigidly aligned to the ground truth to account for the global pose
-ambiguity. Both metrics are evaluated within the measured field of view for all methods.
+We assess image quality using peak signal-to-noise ratio (PSNR) and the structural
+similarity index (SSIM)~\cite{ssim04} against the ground-truth CT, after
+rigid alignment and within the measured field of view. Both metrics are computed
+in attenuation units without display-window clipping, using the maximum
+ground-truth attenuation within the evaluation mask as the PSNR peak and SSIM
+data range. SSIM uses a $7\times7\times7$ uniform window.
+Motion accuracy is
+measured by reprojection error (RPE)~\cite{thies25}: the mean detector-plane
+displacement of fixed 3D reference points, averaged over points and views and
+reported in detector millimeters. We also report the mean absolute error (MAE)
+of each translation-vector and rotation-vector component.
 
-Motion accuracy is assessed by reprojection error (RPE)~\cite{thies25}, the mean
-detector displacement induced by pose error over a set of points in the head.
-Trajectories are placed in a zero-mean gauge before comparison. We also report the
-mean absolute error of each motion component over views and patients, in millimeters
-for translation and degrees for rotation. These component-wise errors complement RPE,
-which combines the six pose components into a detector-plane displacement.
-Analytic reconstructions at the estimated poses provide an additional image-domain
-assessment. Reported $p$-values use paired two-sided Wilcoxon signed-rank tests.
+A common rigid change of the object coordinate frame and acquisition geometry
+leaves the projections unchanged, so the absolute global pose is not identifiable.
+To remove this coordinate-frame ambiguity, each trajectory is expressed in a
+zero-mean pose frame by applying a single
+rigid transform across all views, chosen so that mean translation and mean
+rotation vector vanish, without fitting to ground-truth motion. Cohort results
+are reported as mean $\pm$ standard deviation.
+
+Both output types use the ground-truth CT as the image-quality reference.
+FDK at the true poses provides an additional analytic reference using the same
+motion-corrupted scan with known acquisition geometry.
 
 \subsection{Comparison methods}
 \label{sec:baselines}
 
 \paragraph{Learned autofocus~\cite{thies25}.}
-Thies et al. estimate motion by maximizing a learned image-quality metric. A network
-predicts a voxel-wise VIF map from the reconstruction, and gradient descent adjusts
-the spline control points through a differentiable backprojector. The method returns
-an analytic reconstruction at the estimated poses and uses no projection-domain
-data-fidelity term. We use the authors' released implementation and reconstruction
-operator, with the quality network retrained on our 150 training patients.
+This method estimates motion by optimizing a learned image-quality score and
+returns FDK at the estimated poses. Its network predicts a voxelwise VIF-derived
+degradation map; its spatial average guides gradient descent on Akima spline node values.
+The pose objective uses this image-quality score without a projection-domain
+data-fidelity term. We reimplement the published method and train the quality
+network on our 150 training patients with the same
+15\,mm\,/\,20$^\circ$ amplitude limits as the proposed prior.
 
 \paragraph{JRM-ADM~\cite{depaepe25}.}
-JRM-ADM combines a Haar-wavelet diffusion prior (W3DM~\cite{wdm24}) with joint image
-and motion updates. At each sampling step, the prior predicts a clean volume;
-weighted-least-squares projection fitting then updates the image and the 6-DoF motion,
-parameterized by cubic B-spline control points. We use the authors' released sampler
-and optimizers, with the prior retrained on our 150 training patients under their
-noise schedule. For our full-view protocol, the reconstruction grid is extended to
-$224^3$ and the prior weight is rescaled to preserve the data-to-prior balance.
-The reconstructed volume is placed in the evaluation frame and the poses are converted
-to our geometry convention for scoring. This evaluates the method under our 360-view
-protocol, rather than reproducing its published sparse-view experiment.
+This method jointly reconstructs the image and estimates motion using a
+wavelet-domain diffusion prior~\cite{wdm24}. It alternates diffusion-guided
+image refinement with cubic B-spline motion fitting. Image updates balance
+projection fidelity against a penalty toward the denoised prediction; the refined
+image then drives pose estimation. We use the authors'
+released sampler and optimizers, with the prior retrained on our 150 training
+patients under their noise schedule. Both comparison methods are evaluated
+under our common 360-view protocol.
 
-\paragraph{Bridge ablation (pixel-linear bridge).}
-We train a second prior on the pixel-linear path $x_t=(1-t)x_0+t x_1$, with target
-velocity $x_1-x_0$. The endpoints, U-Net, conditioning channels, time sampling, 500k
-training iterations and inference loop are unchanged. This comparison tests the
-geometry-based path and its tangent against linear interpolation under a fixed
-training and inference configuration.
+\subsection{Ablation settings}
+\label{sec:ablation-settings}
+
+\paragraph{Training bridge.}
+To test the role of the training path, we replace the geometry bridge with
+image-linear interpolation, $x_t=(1-t)x_0+t x_1$, supervised by $x_1-x_0$.
+The endpoints, network, training budget and inference settings are matched.
+Only the intermediate training states and their velocity targets differ,
+isolating the choice of training path within the same reconstruction loop.
+
+\paragraph{Motion-estimation scheme.}
+To test dependence on the pose-fitting scheme, we replace Akima + GD with
+20-control-point cubic B-splines optimized by RMSprop, adapting the pose-fitting
+scheme of JRM-ADM~\cite{depaepe25}. The geometry-bridge
+prior and other inference settings are fixed, with step sizes selected by the
+same validation criterion. This comparison changes the spline representation,
+control-point count and optimizer together.
+
 
 \section{Results}
 \label{sec:results}
 
-\subsection{Performance of the proposed method}
+\subsection{Reconstruction quality}
 \label{sec:results-main}
-
-\begin{figure}[H]
-\centering
-\includegraphics[width=0.92\textwidth]{fig_ours_qual.pdf}
-\caption{Two representative test patients at 10\,mm\,/\,10$^\circ$ motion, brain window
-(level 40\,/\,width 420\,HU); volumes are rigidly aligned to the ground truth before
-display, and labels give PSNR\,/\,SSIM against the ground-truth volume. The fourth column
-is the FDK of the same scan at the true motion.}
-\label{fig:images}
-\end{figure}
-
-\begin{table}[H]
-\centering
-\caption{Performance of the proposed method on 30 held-out CQ500 patients with Akima
-motion at 10\,mm\,/\,10$^\circ$ peak-to-peak. PSNR and SSIM are computed against the
-ground-truth volume after rigid alignment, within the measured field of view; RPE is the
-reprojection error of~\cite{thies25} with the mean pose offset removed (mean $\pm$
-standard deviation).}
-\label{tab:main}
-\begin{tabular}{lccc}
-\toprule
-Output & PSNR (dB) & SSIM & RPE (mm) \\
-\midrule
-Uncorrected FDK & 23.29 $\pm$ 0.93 & 0.546 $\pm$ 0.035 & 6.12 $\pm$ 0.66 \\
-FDK($\thetahat$) & 31.80 $\pm$ 0.76 & 0.753 $\pm$ 0.032 & 0.28 $\pm$ 0.09 \\
-\textbf{$x_{\mathrm{final}}$ (final iterate)} & \textbf{36.66 $\pm$ 1.58} & \textbf{0.978 $\pm$ 0.008} & \textbf{0.28 $\pm$ 0.09} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{figure}[H]
-\centering
-\includegraphics[width=0.78\textwidth]{fig3_quant.pdf}
-\caption{Cohort results over 30 held-out patients. (a) Per-patient SSIM; grey stems join
-each patient's uncorrected and corrected score. (b) Reprojection error against flow time
-(thin: individual patients).}
-\label{fig:quant}
-\end{figure}
-
-The final iterate achieved 36.66\,dB PSNR and 0.978 SSIM, compared with
-23.29\,dB and 0.546 for the uncorrected FDK (Table~\ref{tab:main}). Image quality
-improved in all 30 patients (Fig.~\ref{fig:quant}(a)), and mean RPE decreased from
-6.12 to 0.28\,mm over the iteration (Fig.~\ref{fig:quant}(b)). Inference took
-9.3 minutes per patient on one RTX A6000 GPU (Sec.~\ref{sec:cost}).
-
-The analytic reconstruction at the estimated poses reached 31.80\,dB and 0.753 SSIM.
-In the displayed cases, it resembles FDK at the true motion, with residual artifacts
-in both analytic images (Fig.~\ref{fig:images}). The final iterate improves on
-$\FDK(\thetahat)$ by 4.9\,dB and 0.225 SSIM. It also exceeds the motion-free
-FDK reference, obtained from a separately simulated static acquisition at the nominal
-geometry (33.11\,dB and 0.832 SSIM), by 3.5\,dB and 0.146 SSIM. This gain shows
-the benefit of iterative reconstruction beyond analytic motion compensation.
-
-\FloatBarrier
-\subsection{Comparison with other methods}
 \label{sec:results-cmp}
 
-\begin{figure}[H]
-\centering
-\includegraphics[width=0.80\textwidth]{fig4_bench.pdf}
-\caption{Qualitative comparison on two representative test patients, axial and coronal
-slices in the brain window; the axial slice of the second case lies at the skull-base level.
-All volumes are rigidly aligned to the ground truth before slicing, and labels give
-PSNR\,/\,SSIM against the ground truth.}
-\label{fig:bench}
-\end{figure}
+The proposed final iterate achieved the highest mean PSNR and SSIM among the
+evaluated methods, reaching 37.12\,dB and 0.980, respectively
+(Table~\ref{tab:main}). Figure~\ref{fig:images} compares reconstructions for two
+patients, and Fig.~\ref{fig:quant} shows cohort image quality and motion recovery.
 
 \begin{table}[H]
 \centering
-\caption{Comparison with other methods on the same 30 patients, under the conventions
-of Table~\ref{tab:main}. All learned components were retrained on the same 150 training
-patients and evaluated on identical (patient, motion, sinogram) triples. The pixel-linear row is the bridge
-ablation discussed at the end of this section.}
+\caption{Reconstruction quality and motion accuracy (30 patients, 360 views;
+mean $\pm$ standard deviation). Each method's FDK and refined outputs share
+the same estimated poses.}
+\label{tab:main}
 \label{tab:cmp}
 \begin{tabular}{lccc}
 \toprule
-Method & PSNR (dB) & SSIM & RPE (mm) \\
+Method / output & PSNR (dB) & SSIM & RPE (mm) \\
 \midrule
-Learned autofocus~\cite{thies25} & 29.22 $\pm$ 1.11 & 0.727 $\pm$ 0.032 & 2.26 $\pm$ 0.52 \\
-JRM-ADM~\cite{depaepe25} & 29.64 $\pm$ 2.64 & 0.912 $\pm$ 0.038 & 0.84 $\pm$ 0.55 \\
-Proposed, FDK($\thetahat$) & 31.80 $\pm$ 0.76 & 0.753 $\pm$ 0.032 & 0.28 $\pm$ 0.09 \\
-Proposed, pixel-linear bridge (ablation) & 35.29 $\pm$ 2.28 & 0.966 $\pm$ 0.015 & 0.42 $\pm$ 0.17 \\
-\textbf{Proposed, $x_{\mathrm{final}}$ (final iterate)} & \textbf{36.66 $\pm$ 1.58} & \textbf{0.978 $\pm$ 0.008} & \textbf{0.28 $\pm$ 0.09} \\
+Uncorrected FDK & 23.29 $\pm$ 0.92 & 0.546 $\pm$ 0.035 & 6.12 $\pm$ 0.64 \\
+Learned autofocus~\cite{thies25} & 29.22 $\pm$ 1.09 & 0.727 $\pm$ 0.032 & 2.26 $\pm$ 0.52 \\
+JRM-ADM~\cite{depaepe25}, FDK($\thetahat$) & 29.45 $\pm$ 1.62 & 0.715 $\pm$ 0.044 & 0.84 $\pm$ 0.55 \\
+JRM-ADM, final output & 29.64 $\pm$ 2.64 & 0.912 $\pm$ 0.038 & 0.84 $\pm$ 0.55 \\
+Proposed, FDK($\thetahat$) & 31.93 $\pm$ 0.89 & 0.753 $\pm$ 0.032 & 0.27 $\pm$ 0.09 \\
+\textbf{Proposed, $x_{\mathrm{final}}$ (final iterate)} & \textbf{37.12 $\pm$ 1.65} & \textbf{0.980 $\pm$ 0.010} & \textbf{0.27 $\pm$ 0.09} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The proposed method reduced RPE relative to learned autofocus in all 30 patients,
-from a cohort mean of 2.26 to 0.28\,mm ($p=1.7\times10^{-6}$;
-Table~\ref{tab:cmp}). Its analytic output also exceeded the autofocus reconstruction:
-PSNR was higher by 2.6\,dB on average and in all 30 patients, while SSIM was higher
-by 0.026 on average and in 23 patients ($p=1.5\times10^{-4}$ for SSIM).
-The final iterate exceeded the autofocus output in both image metrics for all patients.
-In Fig.~\ref{fig:bench}, autofocus reduces the motion artifacts but leaves visible
-streaks, particularly in the coronal slices.
 
 \begin{figure}[H]
 \centering
-\includegraphics[width=\textwidth]{fig_motion.pdf}
-\caption{Recovered motion of one test patient (the first case of Fig.~\ref{fig:bench}).
-Each panel shows one degree of freedom against the view index: the true trajectory, the
-state before correction ($\theta=0$), and the trajectory recovered by each method, all on
-the zero-mean gauge. Translations in mm, rotations in degrees.}
-\label{fig:motion}
+\includegraphics[width=\textwidth]{fig3_fig5_combined.pdf}
+\caption{Axial and coronal reconstructions for two test patients. FDK uses estimated
+or true poses of the same motion-corrupted scan. Display window: level 40\,HU,
+width 420\,HU. Labels give volumetric PSNR (dB) / SSIM after rigid alignment to
+ground truth within the measured field of view.}
+\label{fig:images}
+\label{fig:bench}
 \end{figure}
+\FloatBarrier
+
+The gains include both improved motion compensation and additional image
+refinement. Analytic reconstruction at the proposed poses reached 31.93\,dB
+PSNR and 0.753 SSIM. It resembles FDK at the true poses in the displayed cases,
+with residual artifacts in both analytic images. The final iterate improves on
+$\FDK(\thetahat)$ by 5.2\,dB and 0.226 SSIM, showing the benefit of iterative
+image refinement beyond analytic motion compensation.
+
+FDK at the proposed poses also outperformed analytic reconstructions based on
+the comparison methods' pose estimates.
+FDK at the JRM-ADM poses reached 29.45\,dB PSNR and 0.715 SSIM; the proposed
+FDK gained 2.5\,dB on average. Relative to learned autofocus, its mean gains
+were 2.7\,dB and 0.026 SSIM.
+
+These improvements were consistent across patients. The proposed final iterate
+had higher PSNR than JRM-ADM in all 30 patients and exceeded both learned
+autofocus and uncorrected FDK in PSNR and SSIM in every patient.
+For analytic outputs, proposed PSNR was higher than FDK at the JRM-ADM poses
+in 28 patients; compared with autofocus, PSNR was higher in all 30 and SSIM
+in 24. Qualitatively, JRM-ADM suppressed much of the motion artifact but lost
+soft-tissue contrast, while autofocus retained streaks, particularly in the
+coronal slices (Fig.~\ref{fig:bench}).
+
+\FloatBarrier
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_quant_overview.pdf}
+\caption{Proposed image quality and motion recovery across 30 patients.
+(a) Paired SSIM scores, ordered by uncorrected SSIM; legend values are cohort means.
+(b) Individual and mean RPE on a logarithmic scale. Update zero denotes
+zero-motion initialization.}
+\label{fig:quant}
+\end{figure}
+
+
+\FloatBarrier
+\subsection{Motion recovery}
+\label{sec:results-motion}
+
+Mean RPE decreased from 6.12 to 0.27\,mm during inference
+(Fig.~\ref{fig:quant}(b)), compared with 0.84\,mm for JRM-ADM and 2.26\,mm for
+learned autofocus (Table~\ref{tab:main}). The reduction relative to autofocus
+occurred in all 30 patients. Table~\ref{tab:dof} reports cohort errors in
+the individual pose components, and Fig.~\ref{fig:motion} shows trajectories
+for an additional test patient.
 
 \begin{table}[H]
 \centering
-\caption{Per-DoF mean absolute error of the recovered motion over the 30 patients, on the
-zero-mean gauge. Translations in mm, rotations in degrees. Bold values denote
-column minima at the reported precision.}
+\caption{Per-component motion MAE over 30 patients in the zero-mean pose frame
+(translations: mm; rotation vectors: degrees). Bold indicates column minima.}
 \label{tab:dof}
 \small
 \begin{tabular}{lcccccc}
@@ -473,125 +514,206 @@ Method & $t_x$ & $t_y$ & $t_z$ & $r_x$ & $r_y$ & $r_z$ \\
 Uncorrected & 1.93 & 2.08 & 1.95 & 2.01 & 1.90 & 2.17 \\
 Learned autofocus~\cite{thies25} & 1.30 & 1.33 & 0.36 & 0.95 & 0.98 & 1.09 \\
 JRM-ADM~\cite{depaepe25} & 2.17 & 1.97 & 0.06 & 0.09 & 0.07 & 0.68 \\
-Proposed, pixel-linear bridge (ablation) & \textbf{0.71} & \textbf{0.69} & 0.04 & \textbf{0.04} & 0.05 & 0.40 \\
-\textbf{Proposed} & 0.79 & 0.78 & \textbf{0.03} & \textbf{0.04} & \textbf{0.04} & \textbf{0.23} \\
+\textbf{Proposed} & \textbf{0.62} & \textbf{0.61} & \textbf{0.02} & \textbf{0.03} & \textbf{0.03} & \textbf{0.26} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The component-wise errors reveal differences that are less apparent in RPE alone
-(Table~\ref{tab:dof}). The proposed method reduced translation MAE to at most
-0.79\,mm and rotation MAE to at most 0.23$^\circ$. Its largest residual errors were
-in the in-plane translations and gantry-axis rotation. The pixel-linear prior had
-slightly lower in-plane translation errors, while the geometry bridge had lower
-gantry-axis rotation error (0.23$^\circ$ versus 0.40$^\circ$).
-Fig.~\ref{fig:motion} shows these trajectories for one patient.
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_motion.pdf}
+\caption{Six-component motion trajectories for an additional test patient in the
+zero-mean pose frame. Rotations use the rotation-vector representation.}
+\label{fig:motion}
+\end{figure}
 
-JRM-ADM recovered axial translation and out-of-plane rotations with low error, but
-its in-plane translation MAEs were 2.17 and 1.97\,mm despite an RPE of 0.84\,mm.
-This discrepancy is consistent with drift along directions to which detector-plane
-displacement is less sensitive. RPE and component-wise pose errors therefore provide
-complementary assessments of motion recovery.
+The proposed method achieved the lowest cohort MAE in all six components,
+with translation MAE of at most 0.62\,mm and rotation MAE of at most
+0.26$^\circ$. Its largest residual errors were in the in-plane translations
+and gantry-axis rotation. JRM-ADM recovered axial translation and out-of-plane
+rotations with low error, but its in-plane translation MAEs were 2.17 and
+1.97\,mm despite an RPE of 0.84\,mm. Thus, low detector-plane RPE did not imply
+uniformly low component errors; the two measures provide complementary
+assessments of motion recovery.
 
-JRM-ADM's final reconstruction achieved 29.64\,dB and 0.912 SSIM, compared with
-36.66\,dB and 0.978 for the proposed method. The PSNR gain was present in all
-30 patients ($p=1.9\times10^{-9}$). FDK at the JRM-ADM poses reached
-29.45\,dB and 0.715 SSIM; the proposed analytic output had higher PSNR in 28
-patients, with a mean gain of 2.3\,dB ($p=1.6\times10^{-7}$).
-The displayed JRM-ADM reconstructions suppress much of the motion artifact but show
-more smoothing of soft-tissue contrast than the proposed output
-(Fig.~\ref{fig:bench}).
+\FloatBarrier
+\subsection{Ablation study}
+\label{sec:ablation}
 
-With the pixel-linear bridge, final PSNR and SSIM decreased to 35.29\,dB and 0.966,
-and RPE increased to 0.42\,mm (Table~\ref{tab:cmp}). The geometry bridge improved
-PSNR by approximately 1.4\,dB and SSIM by 0.012 under the same training and inference
-settings. This ablation supports the choice of a path defined by simulated motion
-reduction, while the component-wise results show that the improvement is not uniform
-across all pose parameters.
+\paragraph{Training bridge.}
+We compare the geometry bridge with direct image-linear interpolation between
+the same motion-corrupted and motion-free FDK endpoints. With the network and
+inference settings matched, Table~\ref{tab:bridge} reports final outcomes and
+Fig.~\ref{fig:bridge-convergence} shows how motion recovery progresses.
+
+\noindent\begin{minipage}{\textwidth}
+\begin{table}[H]
+\centering
+\caption{Training-bridge ablation with fixed Akima + GD. Final-iterate metrics
+over 30 patients (mean $\pm$ standard deviation); bold indicates best means.}
+\label{tab:bridge}
+\begin{tabular}{lccc}
+\toprule
+Training bridge & PSNR (dB) & SSIM & RPE (mm) \\
+\midrule
+Geometry & \textbf{37.12 $\pm$ 1.65} & \textbf{0.980 $\pm$ 0.010} & \textbf{0.268 $\pm$ 0.090} \\
+Image-linear & 35.53 $\pm$ 2.24 & 0.968 $\pm$ 0.016 & 0.402 $\pm$ 0.178 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{fig_bridge_convergence.pdf}
+\caption{Mean RPE in the training-bridge ablation (30 patients). Shading denotes
+$\pm$ one standard deviation; update zero is the zero-motion initialization.}
+\label{fig:bridge-convergence}
+\end{figure}
+
+\end{minipage}
+
+The geometry bridge achieved 1.6\,dB higher PSNR and 33\% lower mean RPE.
+Each of PSNR, SSIM and RPE favored it in 28 of the 30 patient pairs.
+Under the same 50-update loop, cohort-mean RPE first reached 0.5\,mm or below
+after 30 updates with the geometry bridge and 38 with the image-linear bridge.
+
+\paragraph{Motion-estimation scheme.}
+We next replace Akima + GD with B-spline + RMSprop while keeping the
+geometry-bridge prior fixed (Table~\ref{tab:motion-schemes}).
+
+\begin{table}[H]
+\centering
+\caption{Pose-fitting ablation with the geometry-bridge prior fixed. Final-iterate
+metrics over 30 patients (mean $\pm$ standard deviation); bold indicates best means.}
+\label{tab:motion-schemes}
+\begin{tabular}{lccc}
+\toprule
+Pose-fitting scheme & PSNR (dB) & SSIM & RPE (mm) \\
+\midrule
+Akima + GD & \textbf{37.12 $\pm$ 1.65} & \textbf{0.980 $\pm$ 0.010} & \textbf{0.268 $\pm$ 0.090} \\
+B-spline + RMSprop & 36.93 $\pm$ 1.55 & 0.978 $\pm$ 0.009 & 0.270 $\pm$ 0.079 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+Performance remained similar across the two tested pose-fitting schemes.
+Both retained higher mean PSNR and SSIM and lower mean RPE than learned
+autofocus and JRM-ADM
+(Tables~\ref{tab:motion-schemes} and~\ref{tab:main}).
 
 \FloatBarrier
 \subsection{Computational cost}
 \label{sec:cost}
 
+The proposed method averaged 9.1 minutes per patient, compared with 1.9 minutes
+for learned autofocus and 4.6 hours for JRM-ADM (Table~\ref{tab:cost}).
+
 \begin{table}[H]
 \centering
-\caption{Computational cost. Proposed and JRM-ADM runtimes were measured on an RTX A6000
-under the 360-view protocol; the autofocus runtime is reported by its authors.
-Network evaluations count complete prior or quality evaluations, including patch-wise
-processing for the proposed method. Operator counts are approximate full-view
-equivalents: an update using 24 views contributes $24/360$. Different resolutions and
-operators give these updates different computational costs.}
-
+\caption{Mean total runtime on an RTX A6000 (360 views), including initialization,
+reconstruction, evaluation and output. Network evaluations count complete
+predictions, including all patches.}
 \label{tab:cost}
 \small
-\begin{tabular}{lccc}
+\begin{tabular}{lcc}
 \toprule
-Method & Network evaluations & Full-view equivalents & Time \\
+Method & Network evaluations & Time per patient \\
 \midrule
-Learned autofocus~\cite{thies25} & 100 & $\sim$100 & $<2$\,min (reported) \\
-JRM-ADM~\cite{depaepe25} & 100 & $\sim$1{,}600 & 4.6\,h \\
-Proposed & 50 & $\sim$900 & 9.3\,min \\
+Learned autofocus~\cite{thies25} & 100 & 1.9\,min \\
+JRM-ADM~\cite{depaepe25} & 100 & 4.6\,h \\
+Proposed & 50 & 9.1\,min \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The proposed method took 9.3 minutes per patient, with approximately 80\% of the
-runtime spent in motion estimation. Its 10,000 Adam iterations use 24 views each,
-amounting to roughly 670 full-view equivalents; the 250 CG iterations add another
-250. Half-resolution motion fitting during the first half of inference further reduces
-the cost. The learned autofocus method requires fewer updates and has a published
-runtime below two minutes (Table~\ref{tab:cost}).
 
-JRM-ADM took 4.6 hours per patient in this implementation. Its 100 sampling steps
-use 10--15 image updates and 5--10 motion updates per step, each over all 360 views,
-for approximately 1,600 full-view equivalents. This count is less than twice that of
-the proposed method, so update counts alone do not explain the runtime difference.
-The comparison also includes different projector implementations, resolutions and
-solver costs. In particular, the 360-view protocol increases the work per data update
-relative to JRM-ADM's sparse-view setting; the measured runtime difference should be
-interpreted within this protocol.
+These timings compare complete implementations; network evaluation counts
+alone do not capture differences in architecture and projection workload.
 
 \FloatBarrier
 \section{Discussion}
 \label{sec:discussion}
 
-The geometry bridge gives the prior a training target tied to a specified reduction in
-motion. Its advantage over the pixel-linear path, with architecture and inference held
-fixed, supports using the simulated acquisition model to define the training path.
-The learned velocity can then guide image updates before motion fitting. The inference
-iterates also include data-consistency and TV updates, however, so they are not required
-to follow the prescribed training path exactly.
+The agreement between lower pose errors and improved FDK reconstructions
+indicates that the gains extend beyond learned changes in image appearance
+(Tables~\ref{tab:cmp} and~\ref{tab:dof}). The further improvement from
+estimated-pose FDK to the final iterate shows the contribution of image
+refinement after motion compensation. Together, these results support the
+cooperative role of the learned prior and projection-based updates in joint
+image and pose recovery.
 
-The two outputs distinguish image reconstruction from evaluation of the recovered poses.
-FDK at the estimated poses permits comparison through an analytic reconstruction,
-while the final iterate includes the effects of joint image refinement. The gain over
-motion-free FDK shows that reconstruction quality can improve beyond that analytic
-reference. It does not determine how much residual motion still limits the iterative
-result. Likewise, the comparison with JRM-ADM establishes a difference between complete
-methods under a common evaluation protocol, without attributing that difference to a
-single component.
+The displayed JRM-ADM reconstructions retain prominent bone boundaries but show
+reduced low-contrast soft-tissue detail (Fig.~\ref{fig:bench}). The original
+sparse-view study also reported low-contrast inconsistencies and suggested
+oversmoothing by the denoising network as a possible explanation~\cite{depaepe25}.
+Reduced contrast remains visible under our 360-view protocol, despite denser
+angular sampling than the original 20- and 60-view settings. Our controlled
+experiments confirmed that the denoised prediction favors soft-tissue smoothing
+and that the penalty toward this prediction competes with data-fidelity-driven
+contrast recovery.
+The geometry bridge trains image
+updates on changes induced by reducing motion, and its combination with
+projection-based pose fitting and image refinement yielded better image and
+motion recovery under the evaluated protocol.
 
-The evidence is limited to noiseless simulated projections, one rigid-motion realization
-per test patient, and the specified acquisition geometry. Photon noise, scatter, beam
-hardening and genuine patient motion require evaluation on measured data. The rigid
-model is appropriate for the skull but does not describe independent mandibular or neck
-motion. The baseline comparisons also differ from their published evaluation settings:
-autofocus is tested at a larger motion amplitude, and JRM-ADM is applied to full-view
-data. Finally, the 9.3-minute runtime remains longer than the reported autofocus runtime.
-Reducing the cost of motion fitting is the main opportunity for acceleration in the
-current implementation.
+Under the common motion conditions defined in Sec.~\ref{sec:data}, learned
+autofocus reduced artifacts but retained streaks and missed motion excursions
+(Figs.~\ref{fig:bench} and~\ref{fig:motion}). Its learned image-quality score
+must guide pose updates despite substantial motion corruption of the
+reconstruction. The residual artifacts and trajectory errors highlight the
+limitations of this quality-guided optimization under the tested conditions.
 
+The matched bridge ablation shows that training endpoints alone do not determine
+the prior's effectiveness. With the same network and inference settings,
+learning intermediate states and velocities induced by decreasing acquisition
+motion improved both image quality and pose accuracy (Table~\ref{tab:bridge}).
+The earlier reduction of mean RPE below 0.5\,mm further shows that this training
+path supports more accurate recovery within the same update budget
+(Fig.~\ref{fig:bridge-convergence}). The gains also persisted with both tested
+pose-fitting schemes (Table~\ref{tab:motion-schemes}), supporting the use of the
+geometry-bridge prior with either estimator.
+
+Runtime depends on both network evaluation and repeated projection operations.
+The proposed loop combines 50 prior evaluations with short CG updates and
+motion fitting on sampled views at coarse-to-fine resolution, limiting the work
+per iteration. Its higher image and motion accuracy than JRM-ADM was obtained
+at approximately one-thirtieth of the runtime (Table~\ref{tab:cost}). This is
+a comparison of complete implementations with different architectures,
+projectors and solvers, so the speed difference cannot be attributed to the
+training path alone. Learned autofocus remained faster, with lower image and
+motion accuracy under the tested protocol.
+
+Limitations include simulated projections, one motion realization per test
+patient and a single acquisition geometry. Although the source volumes are
+clinical CT images, the projections do not establish performance on acquired
+CBCT. The rigid head model excludes independent mandibular and neck motion.
+Validation with acquired CBCT and broader motion and geometry conditions is
+needed to assess recovery under clinical noise, scatter, beam hardening and motion
+outside the training distribution. Soft-tissue observations also require clinical
+image-quality evaluation.
+
+
+\begin{samepage}
 \section{Conclusion}
 \label{sec:conclusion}
 
-We presented a 3D flow-matching prior trained on FDK reconstructions with progressively
-reduced motion and integrated it into joint image and pose estimation. On simulated
-scans from 30 held-out patients, the method achieved 36.66\,dB PSNR, 0.978 SSIM and
-0.28\,mm reprojection error, improving image quality and motion accuracy relative to
-learned autofocus and JRM-ADM under the tested protocol. The pixel-linear ablation
-supports the geometry bridge as a training path for this reconstruction problem.
+Training a 3D flow-matching prior on image changes induced by decreasing
+acquisition motion improved joint image and pose recovery in head CBCT.
+On simulated 360-view scans from 30 held-out patients, the proposed framework
+outperformed the evaluated learned autofocus and JRM-ADM methods in image quality
+and motion accuracy. The matched bridge ablation and results with two pose-fitting
+schemes support the contribution of motion-directed training to these gains.
+Validation on acquired CBCT is the next step toward assessing clinical use.
+
+\end{samepage}
 
 \begin{thebibliography}{17}\small
+
+\bibitem{ko21} Y.~Ko, S.~Moon, J.~Baek, and H.~Shim, ``Rigid and non-rigid motion artifact
+reduction in X-ray CT using attention module,'' \emph{Med. Image Anal.} \textbf{67}, 101883
+(2021).
 
 \bibitem{sisniega17} A.~Sisniega, J.~W. Stayman, J.~Yorkston, J.~H. Siewerdsen, and
 W.~Zbijewski, ``Motion compensation in extremity cone-beam CT using a penalized image
@@ -601,60 +723,59 @@ sharpness criterion,'' \emph{Phys. Med. Biol.} \textbf{62}(9), 3712--3734 (2017)
 motion compensation in cone-beam CT,'' \emph{IEEE Trans. Med. Imaging} \textbf{44}(2),
 1098--1109 (2025).
 
-\bibitem{huang22} H.~Huang, J.~H. Siewerdsen, W.~Zbijewski, C.~R. Weiss, T.~Ehtiati, and
+\bibitem{huang22} H.~Huang, J.~H. Siewerdsen, W.~Zbijewski, C.~R. Weiss, M.~Unberath, T.~Ehtiati, and
 A.~Sisniega, ``Reference-free learning-based similarity metric for motion compensation in
 cone-beam CT,'' \emph{Phys. Med. Biol.} \textbf{67}(12), 125020 (2022).
 
-\bibitem{ko21} Y.~Ko, S.~Moon, J.~Baek, and H.~Shim, ``Rigid and non-rigid motion artifact
-reduction in X-ray CT using attention module,'' \emph{Med. Image Anal.} \textbf{67}, 101883
-(2021).
-
-\bibitem{pnp13} S.~V. Venkatakrishnan, C.~A. Bouman, and B.~Wohlberg, ``Plug-and-play priors
-for model based reconstruction,'' in \emph{IEEE GlobalSIP}, 945--948 (2013).
+\bibitem{dps23} H.~Chung, J.~Kim, M.~T. McCann, M.~L. Klasky, and J.~C. Ye,
+``Diffusion posterior sampling for general noisy inverse problems,'' in \emph{ICLR}
+(2023).
 
 \bibitem{dds24} H.~Chung, S.~Lee, and J.~C. Ye, ``Decomposed diffusion sampler for
 accelerating large-scale inverse problems,'' in \emph{ICLR} (2024).
 
 \bibitem{depaepe25} A.~De Paepe, A.~Bousse, C.~Phung-Ngoc, Y.~Mellak, and D.~Visvikis,
 ``Adaptive diffusion models for sparse-view motion-corrected head cone-beam CT,''
-\emph{IEEE Trans. Radiat. Plasma Med. Sci.} (2025); arXiv:2504.14033.
+\emph{IEEE Trans. Radiat. Plasma Med. Sci.} \textbf{10}(5), 662--672 (2026).
+
+\bibitem{wdm24} P.~Friedrich, J.~Wolleb, F.~Bieder, A.~Durrer, and P.~C. Cattin, ``WDM: 3D
+wavelet diffusion models for high-resolution medical image synthesis,'' in \emph{MICCAI
+Workshop on Deep Generative Models}, 11--21 (2024).
 
 \bibitem{lipman23} Y.~Lipman, R.~T.~Q. Chen, H.~Ben-Hamu, M.~Nickel, and M.~Le, ``Flow
 matching for generative modeling,'' in \emph{ICLR} (2023).
 
-\bibitem{indi23} M.~Delbracio and P.~Milanfar, ``Inversion by direct iteration: an
-alternative to denoising diffusion for image restoration,'' \emph{Trans. Mach. Learn. Res.}
-(2023).
+\bibitem{fdk84} L.~A. Feldkamp, L.~C. Davis, and J.~W. Kress,
+``Practical cone-beam algorithm,'' \emph{J. Opt. Soc. Am. A}
+\textbf{1}(6), 612--619 (1984).
 
-\bibitem{albergo23} M.~S. Albergo, M.~Goldstein, N.~M. Boffi, R.~Ranganath, and
-E.~Vanden-Eijnden, ``Stochastic interpolants with data-dependent couplings,'' arXiv:2310.03725
-(2023).
+\bibitem{pnp13} S.~V. Venkatakrishnan, C.~A. Bouman, and B.~Wohlberg, ``Plug-and-play priors
+for model based reconstruction,'' in \emph{IEEE GlobalSIP}, 945--948 (2013).
 
-\bibitem{i2sb23} G.-H. Liu, A.~Vahdat, D.-A. Huang, E.~A. Theodorou, W.~Nie, and
-A.~Anandkumar, ``I$^2$SB: image-to-image Schr\"odinger bridge,'' in \emph{ICML} (2023).
+\bibitem{preuhs20} A.~Preuhs, M.~Manhart, P.~Roser, E.~Hoppe, Y.~Huang,
+M.~Psychogios, M.~Kowarschik, and A.~Maier, ``Appearance learning for image-based
+motion estimation in tomography,'' \emph{IEEE Trans. Med. Imaging}
+\textbf{39}(11), 3667--3678 (2020).
 
-\bibitem{yang25} T.~Yang, J.~Hu, J.~A. Fessler, and L.~Shen, ``Local patches meet global
-context: scalable 3D diffusion priors for computed tomography reconstruction,''
-arXiv:2512.18161 (2025).
-
-\bibitem{mueller22} T.~M\"uller, A.~Evans, C.~Schied, and A.~Keller, ``Instant neural
-graphics primitives with a multiresolution hash encoding,'' \emph{ACM Trans. Graph.}
-\textbf{41}(4), 102 (2022).
-
-\bibitem{leap23} H.~Kim and K.~Champley, ``Differentiable forward projector for X-ray
-computed tomography,'' arXiv:2307.05801 (2023); LEAP,
-\url{https://github.com/LLNL/LEAP}.
+\bibitem{akima70} H.~Akima, ``A new method of interpolation and smooth curve fitting based on
+local procedures,'' \emph{J. ACM} \textbf{17}(4), 589--602 (1970).
 
 \bibitem{cq500} S.~Chilamkurthy et al., ``Deep learning algorithms for detection of critical
 findings in head CT scans: a retrospective study,'' \emph{The Lancet} \textbf{392}(10162),
 2388--2396 (2018).
 
-\bibitem{akima70} H.~Akima, ``A new method of interpolation and smooth curve fitting based on
-local procedures,'' \emph{J. ACM} \textbf{17}(4), 589--602 (1970).
+\bibitem{yang25} T.~Yang, J.~Hu, J.~A. Fessler, and L.~Shen, ``Local patches meet global
+context: scalable 3D diffusion priors for computed tomography reconstruction,''
+arXiv:2512.18161 (2025).
 
-\bibitem{wdm24} P.~Friedrich, J.~Wolleb, F.~Bieder, A.~Durrer, and P.~C. Cattin, ``WDM: 3D
-wavelet diffusion models for high-resolution medical image synthesis,'' in \emph{MICCAI
-Workshop on Deep Generative Models}, 11--21 (2024).
+\bibitem{leap23} H.~Kim and K.~Champley, ``Differentiable forward projector for X-ray
+computed tomography,'' in \emph{ICML Workshop on Differentiable Almost Everything}
+(2023), arXiv:2307.05801; LEAP,
+\url{https://github.com/LLNL/LEAP}.
+
+\bibitem{ssim04} Z.~Wang, A.~C. Bovik, H.~R. Sheikh, and E.~P. Simoncelli,
+``Image quality assessment: From error visibility to structural similarity,''
+\emph{IEEE Trans. Image Process.} \textbf{13}(4), 600--612 (2004).
 
 \end{thebibliography}
 

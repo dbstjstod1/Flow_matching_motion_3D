@@ -161,7 +161,15 @@ def main(argv=None):
     recon = ThiesConeRecon(cfg, ramp_window=a.ramp, distance_weight=a.distance_weight)
     est_grid = VolumeGrid.centred(a.est_shape, a.est_voxel_mm)
     out_grid = VolumeGrid.centred(a.out_shape, a.out_voxel_mm)
+    # 2026-12-11 INFERENCE CLOCK (user: the paper reports inference time only): the filtering, the
+    # 100 GD iterations and the final 256^3 reconstruction. NOT counted: simulating the scan,
+    # loading the network, the RPE printouts (ground truth), montages, the uncorrected/reference
+    # reconstructions and every metric. The syncs only order the clock.
+    torch.cuda.synchronize()
+    _ti = time.perf_counter()
     g_filt = recon.filter(y)                       # cosine + ramp, ONCE (L207-211)
+    torch.cuda.synchronize()
+    infer_s = time.perf_counter() - _ti
     print(f"[bench-thies] filtered sinogram {tuple(g_filt.shape)} | est {est_grid.shape} "
           f"@ {a.est_voxel_mm:g} mm -> out {out_grid.shape} @ {a.out_voxel_mm:g} mm")
 
@@ -170,6 +178,8 @@ def main(argv=None):
     hist = []
     t0 = time.time()
     for n in range(a.iters):
+        torch.cuda.synchronize()
+        _ti = time.perf_counter()
         vol = recon.backproject(g_filt, mot.Pmot(P_nom), est_grid)
         f = net.score(to_unit(vol)[None, None]).mean()
         f.backward()
@@ -193,6 +203,8 @@ def main(argv=None):
                 print("  [step size] WARNING: the first step is larger than the whole motion "
                       "amplitude; expect divergence. Lower --s0.")
         hist.append(dict(n=n, f=float(f.detach()), step=s, grad=gnorm))
+        torch.cuda.synchronize()
+        infer_s += time.perf_counter() - _ti
         if n % 5 == 0 or n == a.iters - 1:
             # NOT under torch.no_grad(): `reprojection_error` fits the SE(3) gauge by gradient
             # descent internally, and its own docstring says so ("The gauge fit is itself an
@@ -211,7 +223,13 @@ def main(argv=None):
 
     # ---- 5. the deliverable: one 256^3 @ 1 mm reconstruction with the final estimate ----------
     with torch.no_grad():
+        torch.cuda.synchronize()
+        _ti = time.perf_counter()
         out_vol = recon.backproject(g_filt, params_to_Pmot(theta_hat, P_nom), out_grid)
+        torch.cuda.synchronize()
+        infer_s += time.perf_counter() - _ti
+        print(f"[bench-thies] inference {infer_s:.1f} s (filter + {a.iters} GD iterations + "
+              f"final reconstruction, no evaluation)", flush=True)
         init_vol = recon.backproject(g_filt, P_nom, out_grid)                 # x = 0, uncorrected
         # Thies' OWN reference: the motion-free scan through the SAME operator.
         y_static = gen.simulate(a.run, P_nom[None])
@@ -224,7 +242,7 @@ def main(argv=None):
     # very digit being compared (same reasoning as cmp_thies_vs_ours, which computes OUR side in
     # fp64 -- the two sides of the paired table must not differ in precision).
     sp = (a.out_voxel_mm,) * 3
-    res = {"args": vars(a), "est_seconds": est_sec, "history": hist}
+    res = {"args": vars(a), "est_seconds": est_sec, "inference_s": infer_s, "history": hist}
     th64, tt64, P64 = theta_hat.double(), theta_true.double(), P_nom.double()
     res["rpe"] = reprojection_error(th64, tt64, P64)
     res["rpe_zero_centred"] = reprojection_error(zero_centre_gauge(th64), tt64, P64)

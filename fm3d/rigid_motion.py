@@ -677,6 +677,33 @@ def zero_centre_gauge(theta: torch.Tensor, iters: int = 20) -> torch.Tensor:
     return torch.cat([Tc[:, :3, 3], so3_log(Tc[:, :3, :3])], dim=-1)
 
 
+def zero_radial_gauge(theta: torch.Tensor, centres: torch.Tensor) -> torch.Tensor:
+    """Move a trajectory onto the ZERO-MEAN-RADIAL slice of the cone-beam SCALE gauge.
+
+    Besides the SE(3) gauge (`zero_centre_gauge`) a cone-beam scan has one more exact
+    invariance. Shrink the object about the isocentre, mu'(q) = s*mu(s*q), and pull every
+    view's translation toward its source position C_v,
+
+        t'_v = C_v + (t_v - C_v) / s          (rotations unchanged),
+
+    and every ray meets the same material at 1/s of the distance with s times the
+    attenuation: the projections are identical. Object size therefore trades against a
+    translation that follows the gantry, and no data term can tell the two apart. Measured
+    2026-12-02 on eight CQ500 test scans x four reconstruction arms: the fitted image scale
+    against the mean radial translation of theta_hat - theta_true correlates at -0.97.
+
+    This picks the representative whose mean radial translation is zero,
+    s = 1 - mean_v(n_v . t_v) / mean_v|C_v| with n_v = C_v/|C_v|. It removes ONE scalar from
+    the whole trajectory and leaves every view free to move along its beam axis (it is not
+    the per-view depth removal). It is a convention, not a measurement: a head does not
+    orbit with the gantry. Differentiable; `centres` are the NOMINAL source positions (V,3).
+    """
+    radii = centres.norm(dim=-1)
+    radial = ((centres * theta[:, :3]).sum(dim=-1) / radii).mean()
+    scale = 1.0 - radial / radii.mean()
+    return torch.cat([centres + (theta[:, :3] - centres) / scale, theta[:, 3:]], dim=-1)
+
+
 def sphere_points(radii=(25.0, 50.0, 100.0), n_per: int = 100, device="cpu",
                   dtype=torch.float32) -> torch.Tensor:
     """(len(radii)*n_per, 3) FIXED points on spheres around the isocentre [mm].

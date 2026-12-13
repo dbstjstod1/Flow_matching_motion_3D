@@ -578,7 +578,8 @@ def main():
     # undoes the geometry that got baked into x_t. Do not cut below 200 without re-running the
     # 3-patient A/B.
     ap.add_argument("--per", type=int, default=200)          # motion iters per ODE step
-    ap.add_argument("--estimator", default="net")            # net = the fullband NGP estimator
+    ap.add_argument("--estimator", default="net",
+                    choices=["net", "mlp", "direct", "direct_bounded", "basis"])
     # PLAIN L2 (user's call, 2026-07-28). `l2si` was inherited from the 2D project, where the
     # flow-matching push and the data-residual update disagreed about the image's overall
     # brightness and a plain L2 sinogram term charged that scale drift to the motion parameters.
@@ -615,6 +616,30 @@ def main():
     # 2026-08-07 with the rest of the dead paths; fullband IS the encoder now, and
     # `exp_est_sweep.py` keeps an explicit-kwargs HASHBL row for reproducing the sweep.)
     ap.add_argument("--views_per_iter", type=int, default=24)
+    # 2026-12-09 (user: bring the CQ500 loop to the clinical estimator settings). Both default to
+    # the values every earlier run used, so stored runs reproduce unchanged.
+    ap.add_argument("--est_levels", type=int, default=16,
+                    help="net estimator: hash-grid levels (16 = fullband; clinical loop uses 8)")
+    ap.add_argument("--epoch_sampler", type=int, default=0,
+                    help="1 = full-pass view sampler (every view once per pass, tail carried "
+                         "over), as in the clinical loop; 0 = independent random subsets")
+    # 2026-12-11 (user: accelerate without changing results). 1 = the estimator's plain-L2 term and
+    # its geometry gradient from one fused Joseph march (motion_estimation._refine_fused); 0 = the
+    # LEAP texture forward + second-march gradient of every earlier run. DEFAULT 1 since
+    # 2026-12-11 (user decision after the 3-case validation in data/accel_state_guiding_20261211:
+    # within the deployed code's own rerun spread). Applies to --loss l2/mse only; any other loss
+    # keeps the old path automatically.
+    ap.add_argument("--est_fused", type=int, default=1,
+                    help="1 = fused one-march L2 value+gradient in the estimator (plain l2 only)")
+    # 2026-12-11: 1 = write the per-step snapshot files from a background thread (same bytes; the
+    # loop no longer waits ~1.5 s per snapshot on the disk write). DEFAULT 1 since 2026-12-11.
+    ap.add_argument("--snap_async", type=int, default=1)
+    # 2026-12-11 (user: every accuracy-preserving acceleration): 1 = on the fused path, replay the
+    # part of each estimator iteration downstream of theta (P(theta), the fused march, d/dtheta)
+    # from a CUDA graph (motion_estimation._refine_fused_graph). Same kernels, bit-identical loss
+    # and d loss/d theta (data/accel_state_guiding_20261211/gate_est_graph.py); 1/2-grid iteration
+    # 7.7 -> 3.9 ms. Only used together with --est_fused.
+    ap.add_argument("--est_graph", type=int, default=1)
     # SOFT-DC STEP. `alpha` is a FIXED fraction of ||z|| along a NORMALIZED direction, so it does
     # not shrink as the data term converges -- it overshoots and ping-pongs. MEASURED on val 0
     # (kappa=0, l2si): the data-prox moved x_t by exactly 10.00%/step while the FM prior moved it
@@ -1000,6 +1025,13 @@ def main():
         # replaced 1e-3 on 2026-07-27 (rot 0.093 vs 0.159 deg at equal cost on the akima55
         # bench, transferred in-loop: x_t 34.25 -> 35.85 dB, ALL FOUR metric cells improved).
         est_kw["lr"] = 3e-3
+        est_kw["n_levels"] = args.est_levels
+    est_kw["epoch_sampler"] = bool(args.epoch_sampler)
+    est_kw["fused_l2"] = bool(args.est_fused) and args.loss in ("l2", "mse")
+    est_kw["cuda_graph"] = est_kw["fused_l2"] and bool(args.est_graph)
+    if args.est_fused and not est_kw["fused_l2"]:
+        print(f"estimator: --est_fused covers plain l2 only; --loss {args.loss} keeps the "
+              f"texture-forward path")
     # THE MATCHED lr IS TUNED FOR L2 (and equivalently for l2si: their gradients differ by a
     # measured factor of 1.00 +- 0.01 in norm, and Adam normalises per parameter anyway).
     # lncc/ncc/ramp are a different story -- their gradient MAGNITUDES differ by orders, so this
@@ -1009,7 +1041,8 @@ def main():
     # lr is a confound, not an ablation; pass an explicit --lr with them.
     if args.lr is not None:                    # explicit --lr overrides the matched pair
         est_kw["lr"] = args.lr
-    print(f"estimator: {args.estimator} (fullband NGP) lr={est_kw.get('lr')} "
+    est_label = "fullband NGP" if args.estimator in ("net", "mlp") else args.estimator
+    print(f"estimator: {est_label} lr={est_kw.get('lr', 'constructor default')} "
           f"views/iter={args.views_per_iter} loss={args.loss}")
     # ---- the grid the ESTIMATOR works on, which need not be the reconstruction grid ------------
     # Thies fits motion on 128^3 @ 2 mm and reconstructs at 256^3 @ 1 mm. A rigid 6-DoF trajectory
@@ -1076,8 +1109,17 @@ def main():
             return args.per
         return max(1, int(round(2.0 * args.per * (k + 0.5) / args.n_steps)))
 
+    # 2026-12-11 INFERENCE CLOCK (user: the paper reports inference time only). It counts the work
+    # that turns the measured projections into the delivered volume: this cold-start FDK and every
+    # step's prior / estimator / data / TV update. NOT counted: simulating the scan, loading the
+    # network, every metric (they need the ground truth), snapshot writing and montages. The
+    # device syncs around it only order the clock; the numerics are untouched.
+    torch.cuda.synchronize()
+    _inf_t0 = time.perf_counter()
     with torch.no_grad():
         x = gen.fdk(y, gen.P_nom[None])[0]                               # cold start: uncorrected
+    torch.cuda.synchronize()
+    infer_s = time.perf_counter() - _inf_t0
     patch = ca["patch"]
 
     # EVERY volume in a montage is shown in the GT's frame. The blind problem has an exact SE(3)
@@ -1147,8 +1189,55 @@ def main():
     ng = args.asd_ng or args.tv_iters
     N = args.n_steps
     x_cold = x.clone()                     # the uncorrected FDK -- where every pass starts
+    # 2026-12-11 STAGE PROFILER (off unless FM3D_STAGE_PROF=1). It only adds device syncs at
+    # stage boundaries, so the numerics are untouched. FM3D_TORCH_PROF="10,30" additionally
+    # records a torch.profiler kernel table of the prior / estimator / data step at those steps.
+    import contextlib
+    _sprof = os.environ.get("FM3D_STAGE_PROF") == "1"
+    _tprof_steps = {int(s) for s in os.environ.get("FM3D_TORCH_PROF", "").split(",") if s.strip()}
+    _stage_log = []
+
+    def _tick():
+        if _sprof:
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
+    def _tprof(k, name):
+        if k not in _tprof_steps:
+            return contextlib.nullcontext()
+        from torch.profiler import ProfilerActivity, profile
+
+        @contextlib.contextmanager
+        def _cm():
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+                yield
+                torch.cuda.synchronize()
+            pdir = os.path.join(args.out, "prof")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, f"step{k:03d}_{name}.txt"), "w") as fh:
+                fh.write(p.key_averages().table(sort_by="cuda_time_total", row_limit=40))
+                fh.write("\n\n")
+                fh.write(p.key_averages().table(sort_by="cpu_time_total", row_limit=25))
+        return _cm()
+
+    def _write_snap(obj, tmp, final):
+        torch.save(obj, tmp)
+        os.replace(tmp, final)
+
+    _snap_jobs = []
+    _snap_pool = None
+    if args.snap_async:
+        from concurrent.futures import ThreadPoolExecutor
+        _snap_pool = ThreadPoolExecutor(max_workers=1)
+
+    torch.cuda.synchronize()
+    _loop_t0 = time.perf_counter()
     for k in range(N * args.passes):
         t_wall = time.time()
+        torch.cuda.synchronize()
+        _inf_step0 = time.perf_counter()
+        _t0 = _tick()
         kk = k % N
         t = kk / N
         dt = 1.0 / N
@@ -1186,10 +1275,12 @@ def main():
             from fm3d.w3dm_prior import w3dm_predict
             x_prior = w3dm_predict(w3dm, x, t, dt, tmax=args.w3dm_tmax, generator=gnoise)
         else:
-            x_prior = fm_predict(
-                model, gen, x, t, dt, patch, context=args.context,
-                n_offsets=args.patch_offsets, generator=gtile, blend=args.blend,
-                batch=args.prior_batch, amp=args.prior_amp, net_out=ca.get("target", "v"))
+            with _tprof(k, "prior"):
+                x_prior = fm_predict(
+                    model, gen, x, t, dt, patch, context=args.context,
+                    n_offsets=args.patch_offsets, generator=gtile, blend=args.blend,
+                    batch=args.prior_batch, amp=args.prior_amp, net_out=ca.get("target", "v"))
+        _t1 = _tick()
 
         # 2. ESTIMATE on the improved image (Gauss-Seidel, not simultaneous)
         if args.theta_oracle:
@@ -1201,9 +1292,12 @@ def main():
             theta = theta_true
         else:
             gg = use_grid(t)
-            loss = est.refine_global(est_ref(x_prior, gg["n"]), gg["y"], iters=per_at(k))
+            with _tprof(k, "estimator"):
+                loss = est.refine_global(est_ref(x_prior, gg["n"]), gg["y"], iters=per_at(k))
             theta = est.current_params()
         theta_hist.append(theta.detach().clone())
+        _t2 = _tick()
+        _t_dc = _t_tv = 0.0
 
         # 3. CORRECT -- PnP forward-backward, carrying z (a faithful PnP: the denoiser is TV,
         #    which cannot go out of distribution the way the learned denoiser does)
@@ -1216,6 +1310,9 @@ def main():
                 dc_v = torch.randperm(cfg.n_views, device=dev)[:args.dc_views]
             # ---- DATA STEP ------------------------------------------------------------
             z_pre = z
+            _ta = _tick()
+            _dc_cm = _tprof(k, "dc")
+            _dc_cm.__enter__()
             if args.dc_op == "fdk":
                 eta = args.fdk_eta_min + (args.fdk_eta - args.fdk_eta_min) * (t ** args.fdk_eta_p)
                 z = fdk_dc_step(z, theta, y[0], gen, eta, meas, views=dc_v)
@@ -1229,6 +1326,9 @@ def main():
             else:
                 g = data_grad(z, theta, y[0], gen, views=dc_v)
                 z = z - a * z.norm() * g / g.norm().clamp_min(1e-12)
+            _dc_cm.__exit__(None, None, None)
+            _tb = _tick()
+            _t_dc += _tb - _ta
             dp = float((z - z_pre).norm())          # ASD-POCS's dp: how far the DATA step moved us
             z_post_data = z                          # for the prior-vs-data budget below
             # ---- PRIOR (TV) STEP ------------------------------------------------------
@@ -1251,6 +1351,7 @@ def main():
                 # every other dc_op.
                 z = z + args.kappa * (sidky_dtv_denoise_3d(
                     z[None, None], args.tv_iters, args.tv_step)[0, 0] - z)
+            _t_tv += _tick() - _tb
         # Per-step movement budget: how far the FM prior moved the volume, how far the data step
         # then moved it, how far TV did. `cg` is not a small nudge but a SOLVE (every iteration
         # takes the optimal step along its residual direction), so dc/fm grows with --cg_iters.
@@ -1272,25 +1373,34 @@ def main():
         # OUTCOME instead -- 1.0 = as much gradient energy as the truth, < 1 = over-smoothed --
         # which is defined identically for the kappa blend, ASD-POCS and ADMM, and is therefore
         # the only way to check that an operator comparison is not secretly a TV-strength one.
-        tv_rel = tv_l1(z) / tv_gt
         ratio = dp / max(d_fm, 1e-12)
         x = z.detach()
+        torch.cuda.synchronize()
+        infer_s += time.perf_counter() - _inf_step0              # end of this step's inference
+        _t3 = _tick()
 
         do_metric = k % max(args.metric_every, 1) == 0 or k == N - 1
         if do_metric and args.metric_mode == "defer":
             # snapshot only: theta is tiny, x_t is 32 MB in fp16. Write-then-rename so a
-            # concurrently watching renderer never reads a half-written file. rot/obs are cheap
-            # (no gauge fit involved), so the convergence readout stays on the console.
-            me = motion_error(theta, theta_true, cfg=cfg)
+            # concurrently watching renderer never reads a half-written file.
+            # 2026-12-11: motion_error (rot/obs vs the TRUE motion, ~1.3 s of gauge fitting) is
+            # evaluation, so it no longer runs inside the loop: it is computed after the loop from
+            # theta_hist[k] -- the same theta, hence the same numbers in `hist` -- and printed
+            # there. tv_rel (vs the GT's TV) likewise only runs on these steps now.
+            tv_rel = tv_l1(x) / tv_gt
             sec = time.time() - t_wall
             hist.append({"step": k, "t": t, "loss": loss, "d_fm": d_fm, "d_dc": dp,
-                         "d_tv": d_tv, "tv_rel": tv_rel, "dc_over_fm": ratio, "sec": sec, **me})
+                         "d_tv": d_tv, "tv_rel": tv_rel, "dc_over_fm": ratio, "sec": sec,
+                         "_me_deferred": True})
             tmp = os.path.join(snap_dir, f".step{k:03d}.tmp")
-            torch.save({"step": k, "t": t, "theta": theta.detach().cpu(),
-                        "x_t": x.half().cpu(), "loss": loss}, tmp)
-            os.replace(tmp, os.path.join(snap_dir, f"step{k:03d}.pt"))
-            print(f"step {k:3d} t={t:.2f} | fit {loss:.5f} | rot {me['rot_rmse_deg']:.2f} deg, "
-                  f"obs {me['trans_obs_mm']:.2f} mm | dc/fm {ratio:.1f}x | tv {tv_rel:.3f} "
+            _snap = {"step": k, "t": t, "theta": theta.detach().cpu(),
+                     "x_t": x.half().cpu(), "loss": loss}
+            _final = os.path.join(snap_dir, f"step{k:03d}.pt")
+            if args.snap_async:
+                _snap_jobs.append(_snap_pool.submit(_write_snap, _snap, tmp, _final))
+            else:
+                _write_snap(_snap, tmp, _final)
+            print(f"step {k:3d} t={t:.2f} | fit {loss:.5f} | dc/fm {ratio:.1f}x | tv {tv_rel:.3f} "
                   f"| {sec:.1f}s (snap)",
                   flush=True)
         elif do_metric:
@@ -1335,6 +1445,31 @@ def main():
         else:
             print(f"step {k:3d} t={t:.2f} | fit {loss:.5f} | {time.time() - t_wall:.1f}s",
                   flush=True)
+        if _sprof:
+            _t4 = _tick()
+            _row = {"step": k, "prior": _t1 - _t0, "estimator": _t2 - _t1, "dc": _t_dc,
+                    "tv": _t_tv, "bookkeeping": _t3 - _t2 - _t_dc - _t_tv,
+                    "snapshot_print": _t4 - _t3, "total": _t4 - _t0}
+            _stage_log.append(_row)
+            print("prof " + " ".join(f"{q} {v:.3f}" if q != "step" else f"{q} {v}"
+                                     for q, v in _row.items()), flush=True)
+    torch.cuda.synchronize()
+    loop_s = time.perf_counter() - _loop_t0
+    for _job in _snap_jobs:                # every snapshot is on disk before anything reads them
+        _job.result()
+    if _snap_pool is not None:
+        _snap_pool.shutdown(wait=True)
+    # the deferred evaluation of the snapshot steps (see the defer branch above)
+    for h in hist:
+        if h.pop("_me_deferred", False):
+            h.update(motion_error(theta_hist[h["step"]], theta_true, cfg=cfg))
+            print(f"step {h['step']:3d} | rot {h['rot_rmse_deg']:.2f} deg, "
+                  f"obs {h['trans_obs_mm']:.2f} mm", flush=True)
+    print(f"timing: inference {infer_s:.1f} s (cold FDK + {N * args.passes} loop steps, no "
+          f"evaluation) | loop wall {loop_s:.1f} s", flush=True)
+    if _sprof:
+        with open(os.path.join(args.out, "stage_profile.json"), "w") as fh:
+            json.dump(_stage_log, fh, indent=1)
 
     # ---- THETA-AVERAGED READOUT (the 2D project's winning technique, ported 2026-07-24) --------
     # The output is FDK(theta_bar), theta_bar = mean of the last K thetas -- NOT FDK(theta_final).
@@ -1392,6 +1527,7 @@ def main():
                 "final": fm, "final_xt": mx_final,
                 "final_s": fm_s, "final_xt_s": mx_final_s,       # vs the static-FDK reference
                 "sfdk_vs_gt": m_sfdk,                             # the operator ceiling
+                "inference_s": infer_s, "loop_s": loop_s,         # 2026-12-11 clocks
                 "x_final": x_final.half().cpu(), "x_t": x.half().cpu()},
                os.path.join(args.out, "result.pt"))
     montage(os.path.join(args.out, "final.png"), gt3, x0_input, x_final_al, x_al, ceil_aligned,

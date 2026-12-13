@@ -6,7 +6,7 @@
 `y` is the measured cone-beam data, and the gradient flows analytically through the projector's
 recovery of the rays from P. See `rigid_motion.py` for how theta enters P.
 
-Three estimators, ONE CONTRACT, so the posterior loop can swap them by name:
+Estimators share ONE CONTRACT, so the posterior loop can swap them by name:
 
     est.refine_global(image, y_meas, iters, prox_anchor=None, prox_lam=0.0) -> float   # last loss
     est.current_params() -> (V, 6)
@@ -18,6 +18,9 @@ independent rigid pose on every view:
     direct   raw (V,6), Adam. No structure at all -- the baseline, and the thing the other two
              have to beat. Its parameters and Adam moments PERSIST across calls, which is what
              gives warm-start continuity down the posterior loop's ODE.
+    direct_bounded
+             independent (V,6) latent poses with the same output bounds as `net`, Adam,
+             and no explicit smoothness penalty; the controlled view-sharing ablation.
     basis    theta = B @ c with B a cubic B-spline basis over the view axis. Band limit is
              explicit (n_ctrl control points) and the waveform is not assumed -- unlike a Fourier
              basis, which on a sinusoidal simulation is handed the answer and scores beautifully
@@ -41,9 +44,9 @@ import torch
 import torch.nn.functional as F
 
 from .filters import DEFAULT_RAMP_WINDOW, ramp_filter
-from .motion_net import MotionNet6DoF
+from .motion_net import MotionNet6DoF, motion6_to_params
 from .projector_3d import forward_project_3d_batched
-from .rigid_motion import params_to_Pmot
+from .rigid_motion import params_to_Pmot, zero_radial_gauge
 
 
 # ======================================================================================
@@ -156,8 +159,31 @@ class _BaseEstimator:
     def __init__(self, cfg, P_nom, u_coords, v_coords, device, *, dx=1.0, dy=1.0, dz=1.0,
                  loss="l2si", lncc_win=9,
                  smooth_w=1e-2, views_per_iter: int | None = None, opt="adam",
-                 decay: float = 1.0, decay_reset: str = "call", view_seed: int | None = 0):
+                 decay: float = 1.0, decay_reset: str = "call", view_seed: int | None = 0,
+                 epoch_sampler: bool = False, fused_l2: bool = False, cuda_graph: bool = False):
         self.cfg, self.P_nom = cfg, P_nom
+        # 2026-12-11 (user: accelerate without changing accuracy). True = on the fused path, record
+        # one iteration's forward + backward as a CUDA graph per estimator grid and replay it; the
+        # view indices go through a fixed buffer and Adam still steps eagerly. Same kernels in the
+        # same order -- it removes the ~300 kernel launches per iteration that left the GPU idle half
+        # the time on the 1/2 grid. Gate: data/accel_state_guiding_20261211/gate_est_graph.py.
+        self.cuda_graph = bool(cuda_graph)
+        self._graphs = {}
+        # 2026-12-11 (user: accelerate without changing results). True = the plain-L2 data term
+        # and its geometry gradient come from ONE march of the pinned Joseph model
+        # (`triton_leap_grad.JosephL2Loss`) on a volume layout staged once per refine_global
+        # call, instead of LEAP's texture forward + a second march for d/dP. Same loss, same
+        # gradient formula; the forward VALUE is the Triton transcription's (~1e-4 from the
+        # texture unit). Gate: scripts/gate_fused_estimator_l2.py. False (default) = every
+        # earlier run's path.
+        self.fused_l2 = bool(fused_l2)
+        self._det_cache = None
+        # 2026-12-09 (user: unify CQ500 with the clinical loop). True = full-pass view sampler:
+        # one random permutation of all views is consumed `views_per_iter` at a time, so every
+        # view is visited once per pass; the tail of a pass is completed from the next
+        # permutation. The pass position PERSISTS across refine_global calls. False (default) =
+        # an independent random subset per iteration, as in every run before this date.
+        self.epoch_sampler, self._pass_perm, self._pass_pos = bool(epoch_sampler), None, 0
         self.u, self.v = u_coords, v_coords
         self.device = device
         self.dx, self.dy, self.dz = dx, dy, dz
@@ -216,6 +242,21 @@ class _BaseEstimator:
             image[None, None], P[None], self.u, self.v,
             dx=self.dx, dy=self.dy, dz=self.dz)[0]
 
+    def _next_views(self):
+        n = self.views_per_iter
+        if not self.epoch_sampler:
+            return torch.randperm(self.V, device=self.device, generator=self._vgen)[:n]
+        if self._pass_perm is None:
+            self._pass_perm = torch.randperm(self.V, device=self.device, generator=self._vgen)
+            self._pass_pos = 0
+        v = self._pass_perm[self._pass_pos:self._pass_pos + n]
+        self._pass_pos += n
+        if len(v) < n:
+            self._pass_perm = torch.randperm(self.V, device=self.device, generator=self._vgen)
+            self._pass_pos = n - len(v)
+            v = torch.cat([v, self._pass_perm[:self._pass_pos]])
+        return v
+
     def _smooth(self, theta):
         """2nd-difference penalty on the trajectory. Zero for `basis`/`net`, whose smoothness is
         structural -- but harmless there, and it keeps one code path."""
@@ -224,7 +265,134 @@ class _BaseEstimator:
         d2 = theta[2:] - 2 * theta[1:-1] + theta[:-2]
         return self.smooth_w * (d2 ** 2).mean()
 
+    def _detector(self):
+        """(du, dv, u0, v_off) of the CURRENT grid, read off the device once per grid (the
+        coordinates are re-pointed by the loop's grid switch, so the cache is keyed on them)."""
+        key = (self.u.data_ptr(), self.v.data_ptr())
+        if self._det_cache is None or self._det_cache[0] != key:
+            from .leap_projector import _detector_params
+            self._det_cache = (key, _detector_params(self.u, self.v))
+        return self._det_cache[1]
+
+    def _refine_fused(self, image, y_meas, iters, prox_anchor, prox_lam):
+        from .triton_leap_grad import JosephL2Loss, stack_transposed
+        if self.loss_kind not in ("l2", "mse"):
+            raise ValueError(f"fused_l2 implements the plain L2 data term only, got '{self.loss_kind}'")
+        opt = self._opt()
+        du, dv, u0, v_off = self._detector()
+        D, H, W = image.shape
+        sv = stack_transposed(image.detach().to(torch.float32).contiguous())   # once per call
+        y32 = y_meas if y_meas.dtype == torch.float32 else y_meas.to(torch.float32)
+        last = None
+        if self.decay != 1.0 and self.decay_reset == "call":
+            self._it = 0
+        if (self.cuda_graph and self.views_per_iter is not None and self.views_per_iter < self.V
+                and (prox_anchor is None or prox_lam <= 0)):
+            return self._refine_fused_graph(sv, y32, iters, D, H, W, du, dv, u0, v_off)
+        for _ in range(iters):
+            if self.decay != 1.0:
+                for g in opt.param_groups:
+                    g["lr"] = self.lr0 * (self.decay ** self._it)
+                self._it += 1
+            opt.zero_grad(set_to_none=True)
+            theta = self._theta()
+            if self.views_per_iter is None or self.views_per_iter >= self.V:
+                th, Pn, yv = theta, self.P_nom, y32
+            else:
+                views = self._next_views()
+                th, Pn, yv = theta[views], self.P_nom[views], y32[views]
+            P = params_to_Pmot(th, Pn).to(torch.float32)
+            loss = JosephL2Loss.apply(P, sv, yv.contiguous(), D, H, W, float(self.dx),
+                                      float(self.dz), du, dv, u0, v_off)
+            loss = loss + self._smooth(theta)
+            if prox_anchor is not None and prox_lam > 0:
+                loss = loss + prox_lam * ((theta - prox_anchor) ** 2).mean()
+            loss.backward()
+            opt.step()
+            last = loss.detach()
+        return float(last) if last is not None else float("nan")
+
+    def _decay_lr(self, opt):
+        if self.decay != 1.0:
+            for g in opt.param_groups:
+                g["lr"] = self.lr0 * (self.decay ** self._it)
+            self._it += 1
+
+    def _fused_loss_of_theta(self, theta, sv, y32, views, D, H, W, du, dv, u0, v_off):
+        """Everything of one fused-L2 iteration downstream of theta (V, 6)."""
+        from .triton_leap_grad import JosephL2Loss
+        th, Pn, yv = theta[views], self.P_nom[views], y32[views]
+        P = params_to_Pmot(th, Pn).to(torch.float32)
+        loss = JosephL2Loss.apply(P, sv, yv.contiguous(), D, H, W, float(self.dx),
+                                  float(self.dz), du, dv, u0, v_off)
+        return loss + self._smooth(theta)
+
+    def _fused_fwd_bwd(self, sv, y32, views, D, H, W, du, dv, u0, v_off):
+        """One fused-L2 forward + backward, exactly the body of `_refine_fused`'s loop."""
+        loss = self._fused_loss_of_theta(self._theta(), sv, y32, views, D, H, W, du, dv, u0, v_off)
+        loss.backward()
+        return loss.detach()
+
+    def _refine_fused_graph(self, sv, y32, iters, D, H, W, du, dv, u0, v_off):
+        """`_refine_fused` with the part downstream of theta replayed from a CUDA graph.
+
+        theta = net(view index) runs eagerly (its hash encoding is tiny-cuda-nn, which records its
+        own stream events and cannot be captured). The graph holds theta -> P(theta) -> fused loss
+        -> d loss / d theta on a fixed theta buffer; the result is pushed through the net with
+        theta.backward(d loss / d theta). That is the chain rule split in two, with the same kernels
+        as `_fused_fwd_bwd`. Per estimator grid (the key) the first call runs 3 ordinary iterations
+        on a side stream (CUDA's warm-up rule; they ARE iterations of the run, sampler and Adam
+        included) and then records once; every later iteration = eager theta, copy theta and the
+        sampler's views into the buffers, replay, eager backward through the net, eager Adam."""
+        opt = self._opt()
+        key = (tuple(sv.shape), y32.data_ptr(), tuple(y32.shape), float(self.dx))
+        G = self._graphs.get(key)
+        last = None
+        if G is None:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            n_warm = min(3, iters)
+            with torch.cuda.stream(s):
+                for _ in range(n_warm):
+                    self._decay_lr(opt)
+                    opt.zero_grad(set_to_none=True)
+                    views = self._next_views()
+                    last = self._fused_fwd_bwd(sv, y32, views, D, H, W, du, dv, u0, v_off)
+                    opt.step()
+                th0 = self._theta().detach()
+            torch.cuda.current_stream().wait_stream(s)
+            iters -= n_warm
+            st = {"sv": sv.clone(),
+                  "views": torch.empty(self.views_per_iter, dtype=torch.long, device=sv.device),
+                  "th": th0.clone().requires_grad_(True)}
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                loss = self._fused_loss_of_theta(st["th"], st["sv"], y32, st["views"],
+                                                 D, H, W, du, dv, u0, v_off)
+                loss.backward()
+                st["loss"] = loss.detach()
+            st["gth"] = st["th"].grad
+            G = self._graphs[key] = (graph, st)
+        else:
+            G[1]["sv"].copy_(sv)
+        graph, st = G
+        for _ in range(iters):
+            self._decay_lr(opt)
+            opt.zero_grad(set_to_none=True)
+            views = self._next_views()
+            theta = self._theta()
+            with torch.no_grad():
+                st["th"].copy_(theta)
+                st["views"].copy_(views)
+            graph.replay()
+            theta.backward(st["gth"])
+            opt.step()
+            last = st["loss"]
+        return float(last) if last is not None else float("nan")
+
     def refine_global(self, image, y_meas, iters=30, *, prox_anchor=None, prox_lam=0.0) -> float:
+        if self.fused_l2:
+            return self._refine_fused(image, y_meas, iters, prox_anchor, prox_lam)
         opt = self._opt()
         last = None
         # Thies restarts his optimization (and therefore his step-size decay) from scratch; ours
@@ -243,8 +411,7 @@ class _BaseEstimator:
                 views = None
                 pred, tgt = self._project(image, theta), y_meas
             else:
-                views = torch.randperm(self.V, device=self.device, generator=self._vgen)[
-                    :self.views_per_iter]
+                views = self._next_views()
                 pred, tgt = self._project(image, theta, views), y_meas[views]
             loss = sinogram_data_loss(pred, tgt, self.loss_kind,
                                       lncc_win=self.lncc_win, du=self.cfg.du)
@@ -280,6 +447,30 @@ class DirectMotionEstimator(_BaseEstimator):
         return self.params
 
 
+class BoundedDirectMotionEstimator(_BaseEstimator):
+    """Six independent latent parameters per view, with the same output map as the net.
+
+    This removes view sharing while retaining the hash MLP's zero initialization,
+    translation/rotation bounds, Adam optimizer, and persistent optimization state.
+    No explicit trajectory penalty is added. The legacy `direct` estimator retains
+    its original physical-coordinate parameterization and defaults.
+    """
+
+    def __init__(self, *a, lr=3e-3, trans_max_mm=15.0, rot_max_deg=8.0,
+                 smooth_w=0.0, **kw):
+        if smooth_w != 0:
+            raise ValueError("direct_bounded ablation requires smooth_w=0")
+        super().__init__(*a, smooth_w=0.0, **kw)
+        self.raw = torch.zeros(self.V, 6, device=self.device, requires_grad=True)
+        self.trans_max_mm, self.rot_max_deg = trans_max_mm, rot_max_deg
+        self.lr0 = lr
+        self._optim = self._make_opt([self.raw], lr)
+
+    def _theta(self):
+        return motion6_to_params(self.raw, trans_max_mm=self.trans_max_mm,
+                                 rot_max_deg=self.rot_max_deg)
+
+
 class BasisMotionEstimator(_BaseEstimator):
     """theta = B @ c, cubic B-spline over the view axis. Explicit band limit, no assumed shape."""
 
@@ -299,8 +490,15 @@ class NetMotionEstimator(_BaseEstimator):
     """MotionNet6DoF (AI_Geocal's architecture, band-limited settings). Deployed default in 2D."""
 
     def __init__(self, *a, lr=3e-3, enc="hash", n_levels=16, base_resolution=16,
-                 per_level_scale=1.5, fourier_m=8, trans_max_mm=15.0, rot_max_deg=8.0, **kw):
+                 per_level_scale=1.5, fourier_m=8, trans_max_mm=15.0, rot_max_deg=8.0,
+                 zero_radial=False, **kw):
         super().__init__(*a, **kw)
+        # Optional: keep every trajectory on the zero-mean-radial slice of the cone-beam scale
+        # gauge (rigid_motion.zero_radial_gauge). Off by default -- the 50-step loop is unchanged.
+        self._centres = None
+        if zero_radial:
+            from .geometry_3d import source_positions
+            self._centres = source_positions(self.P_nom.double()).to(self.P_nom.dtype)
         self.net = MotionNet6DoF(
             self.V, enc=enc, n_levels=n_levels, base_resolution=base_resolution,
             per_level_scale=per_level_scale, fourier_m=fourier_m,
@@ -310,15 +508,18 @@ class NetMotionEstimator(_BaseEstimator):
         self.smooth_w = 0.0            # bandwidth is structural; see motion_net.py
 
     def _theta(self):
-        return self.net.all_params(device=self.device)
+        theta = self.net.all_params(device=self.device)
+        return theta if self._centres is None else zero_radial_gauge(theta, self._centres)
 
 
 def make_estimator(name: str, cfg, P_nom, u, v, device, **kw) -> _BaseEstimator:
     n = name.lower()
     if n == "direct":
         return DirectMotionEstimator(cfg, P_nom, u, v, device, **kw)
+    if n == "direct_bounded":
+        return BoundedDirectMotionEstimator(cfg, P_nom, u, v, device, **kw)
     if n == "basis":
         return BasisMotionEstimator(cfg, P_nom, u, v, device, **kw)
     if n in ("net", "mlp"):
         return NetMotionEstimator(cfg, P_nom, u, v, device, **kw)
-    raise ValueError(f"unknown estimator '{name}' (direct|basis|net)")
+    raise ValueError(f"unknown estimator '{name}' (direct|direct_bounded|basis|net)")

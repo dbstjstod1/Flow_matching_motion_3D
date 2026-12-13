@@ -41,7 +41,6 @@ plt.rcParams.update({
 ARMS = [
     ("Learned autofocus", "data/bench_thies_test30", "theta_hat", C2),
     ("JRM-ADM", "refs/jrm-adm/data/recon_ours_v2", "thetas_est", "#9a5bd2"),
-    ("Proposed, pixel-linear bridge", "data/linbridge_test30", "theta", C3),
     ("Proposed", "data/fm3d_test30_databridge", "theta", C1),
 ]
 DOF = [("$t_x$ (mm)", 0, 1.0), ("$t_y$ (mm)", 1, 1.0), ("$t_z$ (mm)", 2, 1.0),
@@ -81,12 +80,12 @@ def figure(tag, outdir):
             ax.spines[sp].set_visible(False)
         ax.tick_params(length=2.5, width=0.6)
     for ax in axes[1]:
-        ax.set_xlabel("view index")
+        ax.set_xlabel("View index")
         ax.set_xlim(0, V[-1])
     # one legend for the whole figure, above the panels
-    handles = [plt.Line2D([], [], color=INK, lw=1.6, label="True motion"),
+    handles = [plt.Line2D([], [], color=INK, lw=1.6, label="Ground truth"),
                plt.Line2D([], [], color=MUTED, lw=1.0, ls=(0, (3, 2)),
-                          label="Before correction ($\\theta=0$)")]
+                          label="Uncorrected ($\\theta=0$)")]
     handles += [plt.Line2D([], [], color=col, lw=1.1, label=name) for name, _, _, col in ARMS]
     fig.legend(handles=handles, loc="upper center", ncol=len(handles), frameon=False,
                bbox_to_anchor=(0.5, 1.02), handlelength=2.2, columnspacing=1.4)
